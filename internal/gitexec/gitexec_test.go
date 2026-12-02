@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseObjectDependencies(t *testing.T) {
@@ -358,4 +359,151 @@ func TestRemoteObjectFormat(t *testing.T) {
 			t.Fatalf("legacy fallback got %q, want sha1", got)
 		}
 	})
+}
+
+func TestSequentialSyncCommitMessages(t *testing.T) {
+	tmp := t.TempDir()
+	shadowDir := filepath.Join(tmp, "shadow.git")
+	if err := InitRepo(shadowDir, "sha1", "main", true); err != nil {
+		t.Fatal(err)
+	}
+
+	tip1, err := FastImportCommit(shadowDir, "main", "", []FastImportFile{{Path: "a", Data: []byte("1")}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip2, err := FastImportCommit(shadowDir, "main", tip1, []FastImportFile{{Path: "b", Data: []byte("2")}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip3, err := FastImportCommit(shadowDir, "main", tip2, []FastImportFile{{Path: "c", Data: []byte("3")}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runGit("", shadowDir, nil, "log", "--format=%s", tip3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSpace(string(out)), "\n")
+	want := []string{"sync #3", "sync #2", "sync #1"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("sequential sync messages = %v, want %v", got, want)
+	}
+
+	// Orphan commit (parentOID == "") resets numbering back to sync #1.
+	tipOrphan, err := FastImportCommit(shadowDir, "main", "", []FastImportFile{{Path: "d", Data: []byte("4")}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outOrphan, err := runGit("", shadowDir, nil, "log", "-1", "--format=%s", tipOrphan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(outOrphan)) != "sync #1" {
+		t.Fatalf("orphan commit message = %q, want %q", strings.TrimSpace(string(outOrphan)), "sync #1")
+	}
+}
+
+func TestCommitMetaFormattingAndConfig(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "local")
+	shadowDir := filepath.Join(tmp, "shadow.git")
+	if err := InitRepo(localDir, "sha1", "main", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitRepo(shadowDir, "sha1", "main", true); err != nil {
+		t.Fatal(err)
+	}
+	gitDir, err := GitDir(localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default config when unset.
+	def := LoadCommitMeta(gitDir, "origin")
+	if def.Text != "sync" || !def.Incremental || def.DateMode != CommitDateNull {
+		t.Fatalf("unexpected default CommitMeta: %+v", def)
+	}
+
+	// Save & reload fixed text + related date, then incremental text + real date.
+	if err := SaveCommitText(gitDir, "origin", "sync", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveCommitDate(gitDir, "origin", "related"); err != nil {
+		t.Fatal(err)
+	}
+	got := LoadCommitMeta(gitDir, "origin")
+	if got.Text != "sync" || got.Incremental || got.DateMode != CommitDateRelated {
+		t.Fatalf("unexpected reloaded CommitMeta: %+v", got)
+	}
+	if err := SaveCommitText(gitDir, "origin", "backup", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveCommitDate(gitDir, "origin", "real"); err != nil {
+		t.Fatal(err)
+	}
+	got2 := LoadCommitMeta(gitDir, "origin")
+	if got2.Text != "backup" || !got2.Incremental || got2.DateMode != CommitDateReal {
+		t.Fatalf("unexpected reloaded CommitMeta 2: %+v", got2)
+	}
+
+	// Validation errors.
+	if err := SaveCommitText(gitDir, "origin", "   ", false); err == nil {
+		t.Fatal("expected empty commit text to fail")
+	}
+	if err := SaveCommitText(gitDir, "origin", "line1\nline2", false); err == nil {
+		t.Fatal("expected multiline commit text to fail")
+	}
+	if err := SaveCommitDate(gitDir, "origin", "bogus"); err == nil {
+		t.Fatal("expected invalid commit date mode to fail")
+	}
+
+	// Deterministic timestamps and text transitions.
+	fixedNow := time.Date(2026, 12, 2, 15, 45, 30, 0, time.FixedZone("ART", -3*3600))
+	fixedClock := func() time.Time { return fixedNow }
+	wantReal := "1796237130" // 2026-12-02 18:45:30 UTC
+	wantDay := "1796169600"  // 2026-12-02 00:00:00 UTC
+
+	tip1, err := FastImportCommitWithMeta(shadowDir, "main", "", []FastImportFile{{Path: "1", Data: []byte("1")}}, nil, CommitMeta{
+		Text: "sync", Incremental: true, DateMode: CommitDateNull, Now: fixedClock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip2, err := FastImportCommitWithMeta(shadowDir, "main", tip1, []FastImportFile{{Path: "2", Data: []byte("2")}}, nil, CommitMeta{
+		Text: "sync", Incremental: false, DateMode: CommitDateRelated, Now: fixedClock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Switching back to incremental with a new prefix continues sequential numbering from rev-list count + 1.
+	tip3, err := FastImportCommitWithMeta(shadowDir, "main", tip2, []FastImportFile{{Path: "3", Data: []byte("3")}}, nil, CommitMeta{
+		Text: "backup", Incremental: true, DateMode: CommitDateReal, Now: fixedClock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Switching prefix while incremental preserves parent #3 -> #4.
+	tip4, err := FastImportCommitWithMeta(shadowDir, "main", tip3, []FastImportFile{{Path: "4", Data: []byte("4")}}, nil, CommitMeta{
+		Text: "vault", Incremental: true, DateMode: CommitDateNull, Now: fixedClock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runGit("", shadowDir, nil, "log", "--format=%at|%s", tip4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	want := []string{
+		"0|vault #4",
+		wantReal + "|backup #3",
+		wantDay + "|sync",
+		"0|sync #1",
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("commit meta log = %v, want %v", lines, want)
+	}
 }

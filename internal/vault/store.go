@@ -84,6 +84,14 @@ type Store struct {
 	RemoteURL   string
 	VaultBranch string
 	ShadowDir   string
+	CommitMeta  *gitexec.CommitMeta
+}
+
+func (s *Store) commitMeta() gitexec.CommitMeta {
+	if s.CommitMeta != nil {
+		return *s.CommitMeta
+	}
+	return gitexec.DefaultCommitMeta()
 }
 
 // ShadowDirForLocal returns the deterministic shadow repo path inside a local .git directory.
@@ -348,7 +356,7 @@ func (s *Store) ResetVault(ks *crypto.KeySet, params crypto.Argon2Params, object
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
-		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, "", files, nil); err != nil {
+		if _, err := gitexec.FastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, "", files, nil, s.commitMeta()); err != nil {
 			return err
 		}
 		err = gitexec.ShadowPushForce(s.ShadowDir, s.RemoteURL, s.VaultBranch)
@@ -544,7 +552,7 @@ func (s *Store) PushRefsWithOptions(localGitDir string, ks *crypto.KeySet, local
 		}
 		files = append(files, gitexec.FastImportFile{Path: RefsFile, Data: refsCiphertext})
 
-		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, snap.TipOID, files, nil); err != nil {
+		if _, err := gitexec.FastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, snap.TipOID, files, nil, s.commitMeta()); err != nil {
 			return nil, err
 		}
 
@@ -839,7 +847,7 @@ func (s *Store) Rekey(oldKS, newKS *crypto.KeySet, newParams crypto.Argon2Params
 	if opts.PurgeHistory {
 		parentOID = ""
 	}
-	fi, err := gitexec.StartFastImportCommit(s.ShadowDir, s.VaultBranch, parentOID)
+	fi, err := gitexec.StartFastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, parentOID, s.commitMeta())
 	if err != nil {
 		return nil, err
 	}
@@ -944,9 +952,9 @@ func (s *Store) UpdateHeader(ks *crypto.KeySet, mutate func(*Header) error) erro
 		if err != nil {
 			return err
 		}
-		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, snap.TipOID, []gitexec.FastImportFile{
+		if _, err := gitexec.FastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, snap.TipOID, []gitexec.FastImportFile{
 			{Path: HeaderFile, Data: headerBytes},
-		}, nil); err != nil {
+		}, nil, s.commitMeta()); err != nil {
 			return err
 		}
 		err = gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch)

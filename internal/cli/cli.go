@@ -58,6 +58,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runRecoveryKey(rest, stdout, stderr)
 	case "status":
 		err = runStatus(rest, stdout, stderr)
+	case "commit":
+		err = runCommit(rest, stdout, stderr)
 	case "verify":
 		err = runVerify(rest, stdout, stderr)
 	case "mount":
@@ -93,6 +95,7 @@ Repository commands:
   init          Initialize encryption for a local Git repository and remote
   clone         Clone an encrypted remote repository
   status        Show encryption and key status for a configured remote
+  commit        Configure remote shadow commit message and timestamp mode
   verify        Verify remote vault integrity (--full checks all objects)
   rekey         Rotate the vault master key and re-encrypt all objects & refs
 

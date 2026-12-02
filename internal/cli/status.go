@@ -42,11 +42,19 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 		helperStatus = helperPath
 	}
 
+	meta := gitexec.LoadCommitMeta(ctx.GitDir, *remoteName)
+	commitMode := "fixed"
+	if meta.Incremental {
+		commitMode = "incremental"
+	}
+
 	_, _ = fmt.Fprintf(stdout, "Remote:        %s\n", *remoteName)
 	_, _ = fmt.Fprintf(stdout, "ConfiguredURL: %s\n", ctx.RawURL)
 	_, _ = fmt.Fprintf(stdout, "VaultURL:      %s\n", ctx.CleanURL)
 	_, _ = fmt.Fprintf(stdout, "VaultBranch:   %s\n", ctx.VaultBranch)
 	_, _ = fmt.Fprintf(stdout, "ObjectFormat:  %s\n", objFmt)
+	_, _ = fmt.Fprintf(stdout, "CommitText:    %q (%s)\n", meta.Text, commitMode)
+	_, _ = fmt.Fprintf(stdout, "CommitDate:    %s\n", meta.DateMode)
 	_, _ = fmt.Fprintf(stdout, "KeyStatus:     %s\n", keyState)
 	_, _ = fmt.Fprintf(stdout, "RemoteHelper:  %s\n", helperStatus)
 	return nil

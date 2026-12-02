@@ -5,8 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jonathanhecl/githidecrypt/internal/gitexec"
 	"github.com/jonathanhecl/githidecrypt/internal/vault"
@@ -105,6 +107,26 @@ func TestCLIUnitFlagsAndHelp(t *testing.T) {
 		}
 		if !strings.Contains(errBuf.String(), "unsupported object format") {
 			t.Fatalf("unexpected error output: %s", errBuf.String())
+		}
+	})
+
+	t.Run("invalid-commit-options", func(t *testing.T) {
+		tmp := t.TempDir()
+		if err := gitexec.InitRepo(tmp, "sha1", "main", false); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, tmp, "remote", "add", "origin", "githidecrypt::/tmp/r.git")
+
+		for _, sub := range [][]string{
+			{"commit", "date", "bogus"},
+			{"commit", "text", ""},
+			{"commit", "text", "sync", "bogus"},
+			{"commit", "unknown"},
+		} {
+			_, _, code := runCLI(t, tmp, sub...)
+			if code == 0 {
+				t.Fatalf("expected %v to fail", sub)
+			}
 		}
 	})
 }
@@ -961,6 +983,114 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 			t.Fatalf("verify --full failed: %s\n%s", out, errOut)
 		}
 	})
+
+	t.Run("commit-config-on-initialized-repo", func(t *testing.T) {
+		tmp := t.TempDir()
+		passFile := filepath.Join(tmp, "vault.pass")
+		if err := os.WriteFile(passFile, []byte("commit-config-strong-passphrase\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bareRemote := filepath.Join(tmp, "remote.git")
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		repoA := filepath.Join(tmp, "repoA")
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, errOut, code := runCLI(t, repoA, "init", "--password-file", passFile, bareRemote); code != 0 {
+			t.Fatalf("init failed: %s", errOut)
+		}
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+
+		commitAndPush := func(name, content string) {
+			if err := os.WriteFile(filepath.Join(repoA, name), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitTest(t, repoA, "add", ".")
+			runGitTest(t, repoA, "commit", "-m", "Add "+name)
+			runGitTest(t, repoA, "push", "-u", "origin", "main")
+		}
+
+		// 1. Default -> sync #1, timestamp 0
+		commitAndPush("f1.txt", "1")
+		// 2. Fixed text "sync"
+		if _, errOut, code := runCLI(t, repoA, "commit", "text", "sync"); code != 0 {
+			t.Fatalf("commit text failed: %s", errOut)
+		}
+		commitAndPush("f2.txt", "2")
+		// 3. Incremental text "backup" inc
+		if _, errOut, code := runCLI(t, repoA, "commit", "text", "backup", "inc"); code != 0 {
+			t.Fatalf("commit text inc failed: %s", errOut)
+		}
+		commitAndPush("f3.txt", "3")
+		// 4. Date mode: related (day-rounded UTC)
+		if _, errOut, code := runCLI(t, repoA, "commit", "date", "related"); code != 0 {
+			t.Fatalf("commit date related failed: %s", errOut)
+		}
+		commitAndPush("f4.txt", "4")
+		// 5. Date mode: real
+		nowBefore := time.Now().UTC().Unix()
+		if _, errOut, code := runCLI(t, repoA, "commit", "date", "real"); code != 0 {
+			t.Fatalf("commit date real failed: %s", errOut)
+		}
+		commitAndPush("f5.txt", "5")
+		nowAfter := time.Now().UTC().Unix()
+		// 6. Date mode: null
+		if _, errOut, code := runCLI(t, repoA, "commit", "date", "null"); code != 0 {
+			t.Fatalf("commit date null failed: %s", errOut)
+		}
+		commitAndPush("f6.txt", "6")
+
+		logLines := strings.Split(runGitTest(t, bareRemote, "log", "--format=%at|%s", "main"), "\n")
+		if len(logLines) != 6 {
+			t.Fatalf("expected 6 remote commits, got %d:\n%s", len(logLines), strings.Join(logLines, "\n"))
+		}
+
+		parseLine := func(idx int) (int64, string) {
+			tsStr, msg, ok := strings.Cut(logLines[idx], "|")
+			if !ok {
+				t.Fatalf("malformed log line %q", logLines[idx])
+			}
+			ts, err := strconv.ParseInt(tsStr, 10, 64)
+			if err != nil {
+				t.Fatalf("parse timestamp %q: %v", tsStr, err)
+			}
+			return ts, msg
+		}
+
+		// Latest -> oldest:
+		if ts, msg := parseLine(0); ts != 0 || msg != "backup #6" {
+			t.Fatalf("commit 6 = (%d, %q), want (0, backup #6)", ts, msg)
+		}
+		if ts, msg := parseLine(1); msg != "backup #5" || ts < nowBefore-60 || ts > nowAfter+60 {
+			t.Fatalf("commit 5 = (%d, %q), want real timestamp in [%d,%d] and backup #5", ts, msg, nowBefore-60, nowAfter+60)
+		}
+		if ts, msg := parseLine(2); msg != "backup #4" || ts <= 0 || ts%86400 != 0 {
+			t.Fatalf("commit 4 = (%d, %q), want UTC midnight timestamp and backup #4", ts, msg)
+		}
+		if ts, msg := parseLine(3); ts != 0 || msg != "backup #3" {
+			t.Fatalf("commit 3 = (%d, %q), want (0, backup #3)", ts, msg)
+		}
+		if ts, msg := parseLine(4); ts != 0 || msg != "sync" {
+			t.Fatalf("commit 2 = (%d, %q), want (0, sync)", ts, msg)
+		}
+		if ts, msg := parseLine(5); ts != 0 || msg != "sync #1" {
+			t.Fatalf("commit 1 = (%d, %q), want (0, sync #1)", ts, msg)
+		}
+
+		// Verify commit show and status reflect current configuration.
+		out, errOut, code := runCLI(t, repoA, "commit")
+		if code != 0 || !strings.Contains(out, `CommitText: "backup" (incremental)`) || !strings.Contains(out, "CommitDate: null") {
+			t.Fatalf("commit show unexpected: code=%d out=%q err=%q", code, out, errOut)
+		}
+		out, errOut, code = runCLI(t, repoA, "status")
+		if code != 0 || !strings.Contains(out, `CommitText:    "backup" (incremental)`) || !strings.Contains(out, "CommitDate:    null") {
+			t.Fatalf("status unexpected: code=%d out=%q err=%q", code, out, errOut)
+		}
+	})
 }
 
 func TestTransparentWorkflowAndRemoteOpacity(t *testing.T) {
@@ -1042,9 +1172,17 @@ func TestTransparentWorkflowAndRemoteOpacity(t *testing.T) {
 	}
 
 	logMeta := runGitTest(t, bareRemote, "log", "--format=%an|%ae|%at|%cn|%ce|%ct|%s", "main")
-	for _, line := range strings.Split(logMeta, "\n") {
-		if line != "githidecrypt|noreply@githidecrypt.local|0|githidecrypt|noreply@githidecrypt.local|0|sync" {
-			t.Fatalf("remote commit leaked metadata: %q", line)
+	logLines := strings.Split(logMeta, "\n")
+	wantLines := []string{
+		"githidecrypt|noreply@githidecrypt.local|0|githidecrypt|noreply@githidecrypt.local|0|sync #2",
+		"githidecrypt|noreply@githidecrypt.local|0|githidecrypt|noreply@githidecrypt.local|0|sync #1",
+	}
+	if len(logLines) != len(wantLines) {
+		t.Fatalf("expected %d remote sync commits, got %d:\n%s", len(wantLines), len(logLines), logMeta)
+	}
+	for i, line := range logLines {
+		if line != wantLines[i] {
+			t.Fatalf("remote commit %d leaked metadata or wrong sequence: got %q, want %q", i, line, wantLines[i])
 		}
 	}
 

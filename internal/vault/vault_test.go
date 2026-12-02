@@ -208,7 +208,7 @@ func TestStorePushFetchVerifyAndTamperDetection(t *testing.T) {
 		}
 	}
 	logMeta := runCmd(t, bareRemote, "log", "-n", "1", "--format=%an|%ae|%cn|%ce|%s", "main")
-	if logMeta != "githidecrypt|noreply@githidecrypt.local|githidecrypt|noreply@githidecrypt.local|sync" {
+	if logMeta != "githidecrypt|noreply@githidecrypt.local|githidecrypt|noreply@githidecrypt.local|sync #1" {
 		t.Fatalf("unexpected remote commit metadata: %q", logMeta)
 	}
 

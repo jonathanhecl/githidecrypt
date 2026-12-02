@@ -37,7 +37,7 @@
 |---|---|---|
 | **Filenames & Folders** | Normal tree (`secrets/prod.env`, `src/main.go`) | Encrypted inside `tree` objects under `objects/<2hex>/<62hex>.enc` |
 | **File Contents** | Normal plaintext working files | Individually AEAD-encrypted (`XChaCha20-Poly1305`, fresh 24B nonce) |
-| **Commit Messages** | Full history (`"Add billing credentials"`) | Synthetic commit message `"sync"` only |
+| **Commit Messages** | Full history (`"Add billing credentials"`) | Synthetic commit messages (`"sync #1"`, `"sync #2"`, …) only |
 | **Author & Timestamps** | Your real Git identity and commit dates | `githidecrypt <noreply@githidecrypt.local>` at Unix epoch `0 +0000` |
 | **Branches & Tags** | `main`, `feat/billing`, `v1.0`, etc. | Single neutral branch (`main`) + encrypted `refs.enc` manifest |
 | **Object Hashes** | Exact Git `sha1` or `sha256` OIDs preserved | Keyed `HMAC-SHA256` opaque IDs (`objects/19/a8...4f.enc`) |
@@ -168,6 +168,9 @@ githidecrypt clone git@github.com:your-user/your-opaque-repo.git
 git clone githidecrypt::git@github.com:your-user/your-opaque-repo.git
 ```
 
+> [!NOTE]
+> A plain `git clone <url>` without `githidecrypt` downloads the opaque remote vault files (`vault.json`, `refs.enc`, `objects/*.enc`), which cannot be mounted with FUSE. Always use `githidecrypt clone <url>` (or `git clone githidecrypt::<url>`) to decrypt—and if you already ran a plain `git clone` into `./opaque-copy`, you can decrypt it locally without re-downloading via `githidecrypt clone ./opaque-copy ./decrypted-repo`.
+
 ---
 
 ## Transparent Git Usage (No FUSE Required)
@@ -260,7 +263,7 @@ Every secret subkey is derived from a single 32-byte master key with strict HKDF
 
 ```mermaid
 flowchart TD
-    Secret["Passphrase or Binary Key File"] -->|"Argon2id (salt 32B, t=3, m=64MiB, p=4)"| MK["32-byte Master Key"]
+    Secret["Passphrase, Key File, or Combined 2FA (CombineSecrets)"] -->|"Argon2id (salt 32B, t=3, m=64MiB, p=4)"| MK["32-byte Master Key"]
     RK["Optional Recovery Key (GHC1-...)"] -->|"Wrap / Unwrap (AAD = salt)"| MK
     MK -->|"HKDF-SHA256"| K1["KeyCheckKey (vault verification)"]
     MK -->|"HKDF-SHA256"| K2["ObjectEncKey (objects/ AEAD)"]
@@ -271,6 +274,7 @@ flowchart TD
 
 | Purpose | Primitive / Construction | Technical Parameters |
 |---|---|---|
+| **Combined 2FA Secret** | **SHA-256** (`CombineSecrets`) | Domain-separated `"githidecrypt/v1/combined-secret\x00" \|\| SHA-256(password) \|\| SHA-256(keyFile)` when both factors are provided |
 | **Master Key Derivation** | **Argon2id** | 32-byte CSPRNG salt, `time=3`, `memory=64 MiB`, `threads=4`, `keyLen=32` |
 | **Subkey Expansion** | **HKDF-SHA256** | Domain-separated 32-byte keys (`keycheck`, `object-enc`, `object-id`, `refs-enc`, FUSE keys) |
 | **Authenticated Encryption** | **XChaCha20-Poly1305** | Fresh 24-byte CSPRNG nonce per encryption, `"GHC\x01"` framed envelope (+44 bytes overhead) |
@@ -314,6 +318,28 @@ githidecrypt init --key-file ~/.secrets/repo.key --password-file ~/.secrets/repo
 > [!NOTE]
 > `--password` takes **no value** on the command line so typed passwords are never recorded in terminal history—it always prompts via `/dev/tty`. `--password` and `--password-file` are mutually exclusive, while `--key-file` can be combined with either one. Interactive prompts open `/dev/tty` directly so Git's remote-helper stdin protocol stream is never disturbed.
 
+### Overwriting an Existing Remote (`init --force`) & SHA-256 Remotes
+
+- **Overwriting an existing remote vault or plain branch**: By default, `githidecrypt init` refuses if the remote already has a vault or plain Git commits. Pass `--force` to overwrite the remote branch with a fresh orphan encrypted vault (`vault.json` + empty `refs.enc`) using your new key and local object format, then `git push -u origin main`:
+  ```bash
+  githidecrypt init --force --key-file ~/.secrets/new.key --password git@github.com:user/vault.git
+  git push -u origin main
+  ```
+- **SHA-256 remotes (e.g. GitHub SHA-256 repositories)**: `githidecrypt init` automatically probes the remote and selects `--object-format=sha256` when creating a new local repository (or you can pass `--object-format=sha1|sha256` explicitly). Note that `format: sha1|sha256` in `init`/`clone`/`status` refers only to Git's internal object hash format—encryption always uses XChaCha20-Poly1305, Argon2id, HKDF-SHA256, and HMAC-SHA256.
+
+### Remote Commit Metadata (`commit text` / `commit date`)
+
+You can customize the opaque commit message and timestamp written to the remote at any time (even on an already-initialized repository):
+
+```bash
+githidecrypt commit text "sync"          # Fixed message ("sync") without counter
+githidecrypt commit text "sync" inc      # Incremental message ("sync #1", "sync #2", ...) [default]
+githidecrypt commit date real            # Current UTC timestamp
+githidecrypt commit date null            # Epoch 0 timestamp ("0 +0000") [default]
+githidecrypt commit date related         # Current UTC date truncated to 00:00:00 UTC (day-level)
+githidecrypt commit                      # Show current settings
+```
+
 ---
 
 ## Complete End-to-End Walkthrough
@@ -351,7 +377,7 @@ git -C /tmp/opaque-remote.git show-ref
 # <oid> refs/heads/main   (only ONE neutral branch — feat/billing is hidden!)
 
 git -C /tmp/opaque-remote.git log --format="%an <%ae> | %at | %s" main
-# githidecrypt <noreply@githidecrypt.local> | 0 | sync
+# githidecrypt <noreply@githidecrypt.local> | 0 | sync #1
 
 git -C /tmp/opaque-remote.git ls-tree -r --name-only main
 # objects/19/a8...4f.enc
@@ -524,9 +550,10 @@ For large vaults, `verify --full` and `rekey` stream objects out of a single `gi
 
 | Category | Command | Purpose |
 |---|---|---|
-| **Repository** | `githidecrypt init [--remote origin] [--branch main] [--object-format sha1\|sha256] [--key-file <path>] [--password \| --password-file <path>] [--force] [url]` | Configure remote transport and local encryption key (auto-detects remote SHA-1/SHA-256) |
+| **Repository** | `githidecrypt init [--remote origin] [--branch main] [--object-format sha1\|sha256] [--key-file <path>] [--password \| --password-file <path>] [--force] [url]` | Configure remote transport and local encryption key (`--force` overwrites an existing remote vault/branch; auto-detects SHA-1/SHA-256) |
 | **Repository** | `githidecrypt clone [--branch main] [--key-file <path>] [--password \| --password-file <path>] [--recovery-key-file <path>] <url> [dir]` | Verify key, clone vault, and checkout default branch |
-| **Repository** | `githidecrypt status [--remote origin]` | Display remote config, object format, key status, and helper path |
+| **Repository** | `githidecrypt status [--remote origin]` | Display remote config, object format, commit metadata, key status, and helper path |
+| **Repository** | `githidecrypt commit [text "<msg>" [inc] \| date <real\|null\|related> \| show] [--remote origin]` | Configure or show remote shadow commit message and timestamp mode |
 | **Repository** | `githidecrypt verify [--remote origin] [--full] [--key-file <path>] [--password \| --password-file <path>] [--recovery-key-file <path>]` | Verify `vault.json` & `refs.enc` (`--full` audits all objects + graph) |
 | **Repository** | `githidecrypt rekey [--remote origin] [--key-file <path>] [--password \| --password-file <path>] [--recovery-key-file <path>] [--new-key-file <path>] [--new-password \| --new-password-file <path>] [--purge-history]` | Rotate master key and re-encrypt every vault object and ref |
 | **Keys** | `githidecrypt keygen --out <path> [--force]` | Generate a 32-byte random binary key file (`0600`) |
@@ -535,6 +562,7 @@ For large vaults, `verify --full` and `rekey` stream objects out of a single `gi
 | **Keys** | `githidecrypt recovery-key <create\|revoke> [--remote origin] [--out <path>] [--key-file <path>] [--password \| --password-file <path>]` | Create or revoke an exportable `GHC1-...` recovery key |
 | **FUSE (Linux)** | `githidecrypt mount [--init] [--foreground] [--allow-other] [--key-file <path>] [--password \| --password-file <path>] <cipher-dir> <mountpoint>` | Mount encrypted local workspace over Linux FUSE |
 | **FUSE (Linux)** | `githidecrypt umount <mountpoint>` | Unmount FUSE workspace |
+| **Info** | `githidecrypt version` (`-v`, `--version`) | Print CalVer build-date version and build timestamp (`YYYY.MM.DD-HHMMSS+<rev>`) |
 
 ### Environment Variables (Automation & CI)
 

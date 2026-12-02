@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -617,8 +618,165 @@ type FastImportSession struct {
 	closed    bool
 }
 
-// StartFastImportCommit opens a streaming git fast-import commit on refs/heads/<branch>.
+const (
+	// CommitDateNull writes synthetic epoch 0 timestamps ("0 +0000") on shadow commits.
+	CommitDateNull = "null"
+	// CommitDateReal writes the current UTC Unix timestamp on shadow commits.
+	CommitDateReal = "real"
+	// CommitDateRelated writes the current UTC date truncated to 00:00:00 UTC on shadow commits.
+	CommitDateRelated = "related"
+)
+
+// CommitMeta configures the neutral commit message and timestamp written on remote shadow commits.
+type CommitMeta struct {
+	Text        string
+	Incremental bool
+	DateMode    string
+	Now         func() time.Time
+}
+
+// DefaultCommitMeta returns the default remote shadow commit metadata configuration.
+func DefaultCommitMeta() CommitMeta {
+	return CommitMeta{
+		Text:        "sync",
+		Incremental: true,
+		DateMode:    CommitDateNull,
+	}
+}
+
+// ValidateCommitDateMode validates and normalizes a commit date mode ("null", "real", or "related").
+func ValidateCommitDateMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case CommitDateNull:
+		return CommitDateNull, nil
+	case CommitDateReal:
+		return CommitDateReal, nil
+	case CommitDateRelated:
+		return CommitDateRelated, nil
+	default:
+		return "", fmt.Errorf("gitexec: unsupported commit date mode %q (expected real, null, or related)", mode)
+	}
+}
+
+// LoadCommitMeta loads configured remote shadow commit metadata from gitDir's .git/config,
+// falling back to DefaultCommitMeta() for any unset key.
+func LoadCommitMeta(gitDir, remoteName string) CommitMeta {
+	meta := DefaultCommitMeta()
+	if gitDir == "" || remoteName == "" {
+		return meta
+	}
+	prefix := "githidecrypt." + remoteName + "."
+	if v, err := ConfigGet(gitDir, prefix+"commitText"); err == nil && strings.TrimSpace(v) != "" {
+		meta.Text = v
+	}
+	if v, err := ConfigGet(gitDir, prefix+"commitIncremental"); err == nil {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "1", "yes":
+			meta.Incremental = true
+		case "false", "0", "no":
+			meta.Incremental = false
+		}
+	}
+	if v, err := ConfigGet(gitDir, prefix+"commitDate"); err == nil {
+		if mode, vErr := ValidateCommitDateMode(v); vErr == nil {
+			meta.DateMode = mode
+		}
+	}
+	return meta
+}
+
+// SaveCommitText saves the remote shadow commit message prefix and incremental numbering mode.
+func SaveCommitText(gitDir, remoteName, text string, incremental bool) error {
+	if strings.TrimSpace(text) == "" {
+		return errors.New("gitexec: commit text must not be empty")
+	}
+	if strings.ContainsAny(text, "\r\n") {
+		return errors.New("gitexec: commit text must be single-line")
+	}
+	prefix := "githidecrypt." + remoteName + "."
+	if err := ConfigSet(gitDir, prefix+"commitText", text); err != nil {
+		return err
+	}
+	incVal := "false"
+	if incremental {
+		incVal = "true"
+	}
+	return ConfigSet(gitDir, prefix+"commitIncremental", incVal)
+}
+
+// SaveCommitDate validates and saves the remote shadow commit timestamp mode.
+func SaveCommitDate(gitDir, remoteName, dateMode string) error {
+	mode, err := ValidateCommitDateMode(dateMode)
+	if err != nil {
+		return err
+	}
+	return ConfigSet(gitDir, "githidecrypt."+remoteName+".commitDate", mode)
+}
+
+func nextSyncCommitNumber(shadowDir, parentOID string) int {
+	if parentOID == "" {
+		return 1
+	}
+	if out, err := runGit("", shadowDir, nil, "log", "-1", "--format=%s", parentOID); err == nil {
+		subject := strings.TrimSpace(string(out))
+		if idx := strings.LastIndex(subject, " #"); idx >= 0 {
+			if n, convErr := strconv.Atoi(strings.TrimSpace(subject[idx+2:])); convErr == nil && n > 0 {
+				return n + 1
+			}
+		}
+	}
+	if out, err := runGit("", shadowDir, nil, "rev-list", "--count", parentOID); err == nil {
+		if count, convErr := strconv.Atoi(strings.TrimSpace(string(out))); convErr == nil && count > 0 {
+			return count + 1
+		}
+	}
+	return 1
+}
+
+func formatShadowCommitMessage(shadowDir, parentOID string, meta CommitMeta) string {
+	base := strings.TrimSpace(meta.Text)
+	if base == "" {
+		base = "sync"
+	}
+	if !meta.Incremental {
+		return base
+	}
+	return fmt.Sprintf("%s #%d", base, nextSyncCommitNumber(shadowDir, parentOID))
+}
+
+func formatShadowCommitTimestamp(meta CommitMeta) string {
+	nowFn := meta.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	mode, err := ValidateCommitDateMode(meta.DateMode)
+	if err != nil {
+		mode = CommitDateNull
+	}
+	switch mode {
+	case CommitDateReal:
+		return fmt.Sprintf("%d +0000", nowFn().UTC().Unix())
+	case CommitDateRelated:
+		u := nowFn().UTC()
+		day := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+		return fmt.Sprintf("%d +0000", day.Unix())
+	default:
+		return "0 +0000"
+	}
+}
+
+// StartFastImportCommit opens a streaming git fast-import commit on refs/heads/<branch>
+// using DefaultCommitMeta().
 func StartFastImportCommit(shadowDir, branch, parentOID string) (*FastImportSession, error) {
+	return StartFastImportCommitWithMeta(shadowDir, branch, parentOID, DefaultCommitMeta())
+}
+
+// StartFastImportCommitWithMeta opens a streaming git fast-import commit on refs/heads/<branch>
+// using the configured CommitMeta for its message and author/committer timestamp.
+func StartFastImportCommitWithMeta(shadowDir, branch, parentOID string, meta CommitMeta) (*FastImportSession, error) {
+	msg := formatShadowCommitMessage(shadowDir, parentOID, meta)
+	ts := formatShadowCommitTimestamp(meta)
+
 	cmd := exec.Command("git", "--git-dir="+shadowDir, "fast-import", "--force", "--quiet")
 	cmd.Env = SanitizedEnv()
 
@@ -641,9 +799,9 @@ func StartFastImportCommit(shadowDir, branch, parentOID string) (*FastImportSess
 	}
 
 	_, _ = fmt.Fprintf(sess.bw, "commit refs/heads/%s\n", branch)
-	_, _ = sess.bw.WriteString("author githidecrypt <noreply@githidecrypt.local> 0 +0000\n")
-	_, _ = sess.bw.WriteString("committer githidecrypt <noreply@githidecrypt.local> 0 +0000\n")
-	_, _ = sess.bw.WriteString("data 4\nsync\n")
+	_, _ = fmt.Fprintf(sess.bw, "author githidecrypt <noreply@githidecrypt.local> %s\n", ts)
+	_, _ = fmt.Fprintf(sess.bw, "committer githidecrypt <noreply@githidecrypt.local> %s\n", ts)
+	_, _ = fmt.Fprintf(sess.bw, "data %d\n%s\n", len(msg), msg)
 	if parentOID != "" {
 		_, _ = fmt.Fprintf(sess.bw, "from %s\n", parentOID)
 	}
@@ -712,9 +870,15 @@ func (s *FastImportSession) Abort() {
 }
 
 // FastImportCommit writes files and deletions as a neutral commit onto refs/heads/<branch>
-// in shadowDir and returns the resulting commit OID.
+// in shadowDir using DefaultCommitMeta() and returns the resulting commit OID.
 func FastImportCommit(shadowDir, branch, parentOID string, files []FastImportFile, deletions []string) (string, error) {
-	sess, err := StartFastImportCommit(shadowDir, branch, parentOID)
+	return FastImportCommitWithMeta(shadowDir, branch, parentOID, files, deletions, DefaultCommitMeta())
+}
+
+// FastImportCommitWithMeta writes files and deletions as a neutral commit onto refs/heads/<branch>
+// in shadowDir using meta and returns the resulting commit OID.
+func FastImportCommitWithMeta(shadowDir, branch, parentOID string, files []FastImportFile, deletions []string, meta CommitMeta) (string, error) {
+	sess, err := StartFastImportCommitWithMeta(shadowDir, branch, parentOID, meta)
 	if err != nil {
 		return "", err
 	}

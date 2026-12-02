@@ -74,6 +74,8 @@ func (h *Helper) Run() error {
 	}
 
 	h.store = vault.NewStore(h.LocalGitDir, h.RemoteURL, h.VaultBranch)
+	meta := gitexec.LoadCommitMeta(h.LocalGitDir, h.RemoteName)
+	h.store.CommitMeta = &meta
 	if h.ResolveKey == nil {
 		h.ResolveKey = h.defaultResolveKey
 	}

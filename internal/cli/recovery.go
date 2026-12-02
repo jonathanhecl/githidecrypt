@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/jonathanhecl/githidecrypt/internal/crypto"
+	"github.com/jonathanhecl/githidecrypt/internal/gitexec"
 	"github.com/jonathanhecl/githidecrypt/internal/vault"
 )
 
@@ -141,6 +142,8 @@ func loadRemoteMasterAndKeys(remoteName, passwordFile, keyFile string, askPasswo
 		return nil, nil, nil, nil, nil, nil, err
 	}
 	store := vault.NewStore(ctx.GitDir, ctx.CleanURL, ctx.VaultBranch)
+	meta := gitexec.LoadCommitMeta(ctx.GitDir, remoteName)
+	store.CommitMeta = &meta
 	snap, err := store.Sync()
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, err

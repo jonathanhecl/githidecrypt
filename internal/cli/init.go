@@ -85,6 +85,8 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	}
 
 	store := vault.NewStore(gitDir, cleanURL, *branch)
+	meta := gitexec.LoadCommitMeta(gitDir, *remoteName)
+	store.CommitMeta = &meta
 	snap, err := store.Sync()
 	needsReset := false
 	if errors.Is(err, vault.ErrNotVault) {

@@ -204,7 +204,7 @@ func TestEndToEndGitRemoteHelper(t *testing.T) {
 			t.Fatalf("bare remote exposed extra refs:\n%s", refsOut)
 		}
 		logMeta := runGitCmd(t, bareRemote, nil, "log", "--format=%an|%ae|%at|%cn|%ce|%ct|%s", "main")
-		if logMeta != "githidecrypt|noreply@githidecrypt.local|0|githidecrypt|noreply@githidecrypt.local|0|sync" {
+		if logMeta != "githidecrypt|noreply@githidecrypt.local|0|githidecrypt|noreply@githidecrypt.local|0|sync #1" {
 			t.Fatalf("bare remote leaked commit metadata:\n%s", logMeta)
 		}
 		treeNames := strings.Split(runGitCmd(t, bareRemote, nil, "ls-tree", "-r", "--name-only", "main"), "\n")
