@@ -3,10 +3,12 @@ package vault
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"strconv"
 	"strings"
 
@@ -114,4 +116,38 @@ func decryptObjectByOpaqueID(ks *crypto.KeySet, opaqueID string, ciphertext []by
 		Type:    objType,
 		Content: body,
 	}, nil
+}
+
+// ComputeGitOID computes the Git object ID ("<type> <size>\x00<content>") for sha1 or sha256.
+func ComputeGitOID(objectFormat, objType string, content []byte) (string, error) {
+	var h hash.Hash
+	switch strings.ToLower(strings.TrimSpace(objectFormat)) {
+	case "", "sha1":
+		h = sha1.New()
+	case "sha256":
+		h = sha256.New()
+	default:
+		return "", fmt.Errorf("vault: unsupported object format %q", objectFormat)
+	}
+	fmt.Fprintf(h, "%s %d\x00", objType, len(content))
+	h.Write(content)
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// DecryptAndVerifyObjectByOpaqueID decrypts an object stored at opaqueID, recomputes its
+// Git OID under objectFormat, and confirms HMAC(ObjectIDKey, oid) matches opaqueID.
+func DecryptAndVerifyObjectByOpaqueID(ks *crypto.KeySet, opaqueID, objectFormat string, ciphertext []byte) (gitexec.RawObject, error) {
+	obj, err := decryptObjectByOpaqueID(ks, opaqueID, ciphertext)
+	if err != nil {
+		return gitexec.RawObject{}, err
+	}
+	oid, err := ComputeGitOID(objectFormat, obj.Type, obj.Content)
+	if err != nil {
+		return gitexec.RawObject{}, err
+	}
+	if gotOpaque := OpaqueObjectID(ks, oid); gotOpaque != opaqueID {
+		return gitexec.RawObject{}, fmt.Errorf("%w: opaque ID mismatch for computed OID %s", ErrInvalidObjectPayload, oid)
+	}
+	obj.OID = oid
+	return obj, nil
 }

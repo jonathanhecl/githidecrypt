@@ -36,13 +36,20 @@ var (
 	ErrInvalidHeader = errors.New("vault: invalid vault.json header")
 )
 
+// RecoverySlot wraps the vault master key under an exportable recovery key.
+type RecoverySlot struct {
+	Version          int    `json:"version"`
+	WrappedMasterKey string `json:"wrapped_master_key"`
+}
+
 // Header stores the non-secret KDF parameters and encrypted key-verification token in vault.json.
 type Header struct {
-	Version   int                 `json:"version"`
-	Cipher    string              `json:"cipher"`
-	KDF       string              `json:"kdf"`
-	KDFParams crypto.Argon2Params `json:"kdf_params"`
-	KeyCheck  string              `json:"key_check"`
+	Version      int                 `json:"version"`
+	Cipher       string              `json:"cipher"`
+	KDF          string              `json:"kdf"`
+	KDFParams    crypto.Argon2Params `json:"kdf_params"`
+	KeyCheck     string              `json:"key_check"`
+	RecoverySlot *RecoverySlot       `json:"recovery_slot,omitempty"`
 }
 
 // NewHeader constructs a Header encrypted with ks.KeyCheckKey.
@@ -80,6 +87,54 @@ func (h *Header) VerifyKey(ks *crypto.KeySet) error {
 		return ErrWrongKey
 	}
 	return nil
+}
+
+// SetRecoverySlot wraps masterKey with recoveryKey and stores it in h.RecoverySlot.
+func (h *Header) SetRecoverySlot(recoveryKey, masterKey []byte) error {
+	if h == nil {
+		return ErrInvalidHeader
+	}
+	wrapped, err := crypto.WrapMasterKey(recoveryKey, masterKey, h.KDFParams.Salt)
+	if err != nil {
+		return err
+	}
+	h.RecoverySlot = &RecoverySlot{
+		Version:          VaultVersion,
+		WrappedMasterKey: wrapped,
+	}
+	return nil
+}
+
+// RecoverMasterKey unwraps the master key using recoveryKey and verifies it against KeyCheck.
+func (h *Header) RecoverMasterKey(recoveryKey []byte) ([]byte, error) {
+	if h == nil {
+		return nil, ErrInvalidHeader
+	}
+	if h.RecoverySlot == nil || h.RecoverySlot.WrappedMasterKey == "" {
+		return nil, fmt.Errorf("%w: no recovery key configured for this vault", ErrWrongKey)
+	}
+	mk, err := crypto.UnwrapMasterKey(recoveryKey, h.RecoverySlot.WrappedMasterKey, h.KDFParams.Salt)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrWrongKey, err)
+	}
+	ks, err := crypto.DeriveKeySet(mk, h.KDFParams.Salt)
+	if err != nil {
+		crypto.ZeroBytes(mk)
+		return nil, err
+	}
+	defer ks.Zero()
+	if err := h.VerifyKey(ks); err != nil {
+		crypto.ZeroBytes(mk)
+		return nil, err
+	}
+	return mk, nil
+}
+
+// ClearRecoverySlot removes any configured recovery key slot from the header.
+func (h *Header) ClearRecoverySlot() {
+	if h != nil {
+		h.RecoverySlot = nil
+	}
 }
 
 // MarshalJSONBytes serializes Header as formatted JSON.

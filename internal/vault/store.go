@@ -44,12 +44,32 @@ type RemoteSnapshot struct {
 	Tree   map[string]string
 }
 
-// VerifyReport summarizes a full vault integrity check.
+// ProgressFunc receives incremental progress updates during long vault operations.
+type ProgressFunc func(done, total int)
+
+// VerifyReport summarizes a vault integrity check.
 type VerifyReport struct {
-	ObjectFormat string
-	Head         string
-	RefCount     int
-	ObjectCount  int
+	Full             bool
+	ObjectFormat     string
+	Head             string
+	RefCount         int
+	ObjectCount      int
+	ReachableObjects int
+	OrphanObjects    int
+}
+
+// RekeyOptions controls vault key rotation behavior.
+type RekeyOptions struct {
+	PurgeHistory bool
+	Progress     ProgressFunc
+}
+
+// RekeyReport summarizes a completed vault key rotation.
+type RekeyReport struct {
+	ObjectCount     int
+	RefCount        int
+	PurgedHistory   bool
+	HadRecoverySlot bool
 }
 
 // Store manages reading and writing encrypted Git objects against a remote opaque vault
@@ -299,6 +319,12 @@ func (s *Store) PushRefsWithOptions(localGitDir string, ks *crypto.KeySet, local
 			if err != nil {
 				return nil, err
 			}
+			if localKeyRec.RecoverySlotData != "" {
+				header.RecoverySlot = &RecoverySlot{
+					Version:          VaultVersion,
+					WrappedMasterKey: localKeyRec.RecoverySlotData,
+				}
+			}
 			state = NewRefState(localFmt)
 		} else {
 			state, err = s.LoadState(snap, ks)
@@ -437,27 +463,62 @@ func (s *Store) PushRefsWithOptions(localGitDir string, ks *crypto.KeySet, local
 	return nil, errors.New("vault: exceeded concurrent push retries")
 }
 
-// VerifyAll verifies vault.json, decrypts refs.enc, and decrypts/validates every object in objects/.
-func (s *Store) VerifyAll(snap *RemoteSnapshot, ks *crypto.KeySet) (*VerifyReport, error) {
-	state, err := s.LoadState(snap, ks)
-	if err != nil {
-		return nil, err
-	}
+type vaultObjectItem struct {
+	path     string
+	opaqueID string
+	blobOID  string
+}
 
-	type objItem struct {
-		path     string
-		opaqueID string
-		blobOID  string
-	}
-	var items []objItem
-	for path, blobOID := range snap.Tree {
+func collectVaultObjectItems(tree map[string]string) []vaultObjectItem {
+	var items []vaultObjectItem
+	for path, blobOID := range tree {
 		opaqueID, ok := ParseOpaqueIDFromPath(path)
 		if !ok {
 			continue
 		}
-		items = append(items, objItem{path: path, opaqueID: opaqueID, blobOID: blobOID})
+		items = append(items, vaultObjectItem{path: path, opaqueID: opaqueID, blobOID: blobOID})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].path < items[j].path })
+	return items
+}
+
+// VerifyQuick verifies vault.json, decrypts refs.enc, and checks that every ref's root
+// object exists in the remote vault tree without decrypting every object body.
+func (s *Store) VerifyQuick(snap *RemoteSnapshot, ks *crypto.KeySet) (*VerifyReport, error) {
+	state, err := s.LoadState(snap, ks)
+	if err != nil {
+		return nil, err
+	}
+	for refName, oid := range state.Refs {
+		objPath := ObjectPath(OpaqueObjectID(ks, oid))
+		if _, ok := snap.Tree[objPath]; !ok {
+			return nil, fmt.Errorf("vault: ref %s points to missing object %s (%s)", refName, oid, objPath)
+		}
+	}
+	items := collectVaultObjectItems(snap.Tree)
+	return &VerifyReport{
+		Full:         false,
+		ObjectFormat: state.ObjectFormat,
+		Head:         state.Head,
+		RefCount:     len(state.Refs),
+		ObjectCount:  len(items),
+	}, nil
+}
+
+// VerifyFull decrypts and authenticates every object in objects/, verifies its Git OID
+// matches its opaque ID path, and walks the full dependency graph from every ref.
+func (s *Store) VerifyFull(snap *RemoteSnapshot, ks *crypto.KeySet, progress ProgressFunc) (*VerifyReport, error) {
+	state, err := s.LoadState(snap, ks)
+	if err != nil {
+		return nil, err
+	}
+	hashLenBytes, err := gitexec.HashSizeBytes(state.ObjectFormat)
+	if err != nil {
+		return nil, err
+	}
+
+	items := collectVaultObjectItems(snap.Tree)
+	oidToDeps := make(map[string][]string, len(items))
 
 	if len(items) > 0 {
 		blobOIDs := make([]string, len(items))
@@ -468,8 +529,17 @@ func (s *Store) VerifyAll(snap *RemoteSnapshot, ks *crypto.KeySet) (*VerifyRepor
 		if err := gitexec.CatFileBatch(s.ShadowDir, blobOIDs, func(blob gitexec.RawObject) error {
 			it := items[idx]
 			idx++
-			if _, err := decryptObjectByOpaqueID(ks, it.opaqueID, blob.Content); err != nil {
+			rawObj, err := DecryptAndVerifyObjectByOpaqueID(ks, it.opaqueID, state.ObjectFormat, blob.Content)
+			if err != nil {
 				return fmt.Errorf("vault: integrity check failed at %s: %w", it.path, err)
+			}
+			deps, err := gitexec.ParseObjectDependencies(rawObj.Type, rawObj.Content, hashLenBytes)
+			if err != nil {
+				return fmt.Errorf("vault: parse dependencies at %s (%s): %w", it.path, rawObj.OID, err)
+			}
+			oidToDeps[rawObj.OID] = deps
+			if progress != nil {
+				progress(idx, len(items))
 			}
 			return nil
 		}); err != nil {
@@ -477,12 +547,183 @@ func (s *Store) VerifyAll(snap *RemoteSnapshot, ks *crypto.KeySet) (*VerifyRepor
 		}
 	}
 
+	// Verify reachability graph from every ref in refs.enc.
+	visited := make(map[string]struct{}, len(oidToDeps))
+	queue := make([]string, 0, len(state.Refs))
+	for _, oid := range state.Refs {
+		norm := strings.ToLower(strings.TrimSpace(oid))
+		if _, seen := visited[norm]; !seen {
+			visited[norm] = struct{}{}
+			queue = append(queue, norm)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		deps, ok := oidToDeps[cur]
+		if !ok {
+			return nil, fmt.Errorf("vault: integrity check failed: missing referenced object %s (%s)", cur, ObjectPath(OpaqueObjectID(ks, cur)))
+		}
+		for _, dep := range deps {
+			normDep := strings.ToLower(strings.TrimSpace(dep))
+			if _, seen := visited[normDep]; !seen {
+				visited[normDep] = struct{}{}
+				queue = append(queue, normDep)
+			}
+		}
+	}
+
 	return &VerifyReport{
-		ObjectFormat: state.ObjectFormat,
-		Head:         state.Head,
-		RefCount:     len(state.Refs),
-		ObjectCount:  len(items),
+		Full:             true,
+		ObjectFormat:     state.ObjectFormat,
+		Head:             state.Head,
+		RefCount:         len(state.Refs),
+		ObjectCount:      len(items),
+		ReachableObjects: len(visited),
+		OrphanObjects:    len(items) - len(visited),
 	}, nil
+}
+
+// VerifyAll verifies vault.json, decrypts refs.enc, and performs a full object & graph audit.
+func (s *Store) VerifyAll(snap *RemoteSnapshot, ks *crypto.KeySet) (*VerifyReport, error) {
+	return s.VerifyFull(snap, ks, nil)
+}
+
+// Rekey re-encrypts all vault objects, refs.enc, and vault.json under newKS and newParams.
+func (s *Store) Rekey(oldKS, newKS *crypto.KeySet, newParams crypto.Argon2Params, opts RekeyOptions) (*RekeyReport, error) {
+	snap, err := s.Sync()
+	if err != nil {
+		return nil, err
+	}
+	if snap.Empty {
+		return nil, errors.New("vault: remote vault is empty (nothing to rekey)")
+	}
+	state, err := s.LoadState(snap, oldKS)
+	if err != nil {
+		return nil, err
+	}
+
+	hadRecovery := snap.Header.RecoverySlot != nil
+	items := collectVaultObjectItems(snap.Tree)
+
+	files := make([]gitexec.FastImportFile, 0, len(items)+2)
+	newPathSet := make(map[string]bool, len(items))
+
+	if len(items) > 0 {
+		blobOIDs := make([]string, len(items))
+		for i, it := range items {
+			blobOIDs[i] = it.blobOID
+		}
+		idx := 0
+		if err := gitexec.CatFileBatch(s.ShadowDir, blobOIDs, func(blob gitexec.RawObject) error {
+			it := items[idx]
+			idx++
+			rawObj, err := DecryptAndVerifyObjectByOpaqueID(oldKS, it.opaqueID, state.ObjectFormat, blob.Content)
+			if err != nil {
+				return fmt.Errorf("vault: rekey decrypt %s: %w", it.path, err)
+			}
+			_, newPath, newCiphertext, err := EncryptObject(newKS, rawObj)
+			if err != nil {
+				return err
+			}
+			files = append(files, gitexec.FastImportFile{Path: newPath, Data: newCiphertext})
+			newPathSet[newPath] = true
+			if opts.Progress != nil {
+				opts.Progress(idx, len(items))
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	newHeader, err := NewHeader(newKS, newParams)
+	if err != nil {
+		return nil, err
+	}
+	headerBytes, err := newHeader.MarshalJSONBytes()
+	if err != nil {
+		return nil, err
+	}
+	refsCiphertext, err := EncryptRefs(newKS, state)
+	if err != nil {
+		return nil, err
+	}
+	files = append(files,
+		gitexec.FastImportFile{Path: HeaderFile, Data: headerBytes},
+		gitexec.FastImportFile{Path: RefsFile, Data: refsCiphertext},
+	)
+
+	if opts.PurgeHistory {
+		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, "", files, nil); err != nil {
+			return nil, err
+		}
+		if err := gitexec.ShadowPushForce(s.ShadowDir, s.RemoteURL, s.VaultBranch); err != nil {
+			return nil, err
+		}
+	} else {
+		var deletions []string
+		for _, it := range items {
+			if !newPathSet[it.path] {
+				deletions = append(deletions, it.path)
+			}
+		}
+		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, snap.TipOID, files, deletions); err != nil {
+			return nil, err
+		}
+		if err := gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch); err != nil {
+			return nil, err
+		}
+	}
+
+	return &RekeyReport{
+		ObjectCount:     len(items),
+		RefCount:        len(state.Refs),
+		PurgedHistory:   opts.PurgeHistory,
+		HadRecoverySlot: hadRecovery,
+	}, nil
+}
+
+// UpdateHeader syncs the remote vault, verifies ks, applies mutate to vault.json, and pushes.
+func (s *Store) UpdateHeader(ks *crypto.KeySet, mutate func(*Header) error) error {
+	for attempt := 0; attempt < maxPushRetries; attempt++ {
+		snap, err := s.Sync()
+		if err != nil {
+			return err
+		}
+		if snap.Empty {
+			return errors.New("vault: remote vault is empty")
+		}
+		if err := snap.Header.VerifyKey(ks); err != nil {
+			return err
+		}
+		hdr := *snap.Header
+		if snap.Header.RecoverySlot != nil {
+			slotCopy := *snap.Header.RecoverySlot
+			hdr.RecoverySlot = &slotCopy
+		}
+		if err := mutate(&hdr); err != nil {
+			return err
+		}
+		headerBytes, err := hdr.MarshalJSONBytes()
+		if err != nil {
+			return err
+		}
+		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, snap.TipOID, []gitexec.FastImportFile{
+			{Path: HeaderFile, Data: headerBytes},
+		}, nil); err != nil {
+			return err
+		}
+		err = gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, gitexec.ErrNonFastForward) && attempt < maxPushRetries-1 {
+			continue
+		}
+		return err
+	}
+	return errors.New("vault: exceeded concurrent header update retries")
 }
 
 func pickHeadRef(localSymHead string, refs map[string]string) string {

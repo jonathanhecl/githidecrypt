@@ -14,9 +14,13 @@ import (
 )
 
 func testKeySet(t *testing.T, secret string) (*crypto.KeySet, crypto.Argon2Params, *crypto.LocalKeyRecord) {
+	return testKeySetWithSalt(t, secret, 0x42)
+}
+
+func testKeySetWithSalt(t *testing.T, secret string, saltByte byte) (*crypto.KeySet, crypto.Argon2Params, *crypto.LocalKeyRecord) {
 	t.Helper()
 	params := crypto.Argon2Params{
-		Salt:    bytes.Repeat([]byte{0x42}, 32),
+		Salt:    bytes.Repeat([]byte{saltByte}, 32),
 		Time:    1,
 		Memory:  16 * 1024,
 		Threads: 1,
@@ -277,4 +281,289 @@ func gitexecLsBlob(t *testing.T, repoDir, blobOID string) ([]byte, error) {
 		return nil
 	})
 	return data, err
+}
+
+func TestStoreRekeySmallVault(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping vault rekey integration test in -short mode")
+	}
+
+	for _, purgeHistory := range []bool{false, true} {
+		name := "fast-forward"
+		if purgeHistory {
+			name = "purge-history"
+		}
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			localA := filepath.Join(tmp, "repoA")
+			bareRemote := filepath.Join(tmp, "remote.git")
+			localB := filepath.Join(tmp, "repoB")
+
+			if err := gitexec.InitRepo(localA, "sha1", "main", false); err != nil {
+				t.Fatal(err)
+			}
+			if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+				t.Fatal(err)
+			}
+			if err := gitexec.InitRepo(localB, "sha1", "main", false); err != nil {
+				t.Fatal(err)
+			}
+
+			runCmd(t, localA, "config", "user.name", "Alice")
+			runCmd(t, localA, "config", "user.email", "alice@example.com")
+			if err := os.WriteFile(filepath.Join(localA, "a.txt"), []byte("secret-one"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runCmd(t, localA, "add", "a.txt")
+			runCmd(t, localA, "commit", "-m", "Commit one")
+			runCmd(t, localA, "checkout", "-b", "feat/x")
+			if err := os.WriteFile(filepath.Join(localA, "b.txt"), []byte("secret-two"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runCmd(t, localA, "add", "b.txt")
+			runCmd(t, localA, "commit", "-m", "Commit two")
+			runCmd(t, localA, "tag", "-a", "v1.0", "-m", "Release v1.0")
+			runCmd(t, localA, "checkout", "main")
+
+			gitDirA, err := gitexec.GitDir(localA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gitDirB, err := gitexec.GitDir(localB)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ksOld, _, recOld := testKeySetWithSalt(t, "old-vault-secret-123", 0x11)
+			defer ksOld.Zero()
+			ksNew, paramsNew, _ := testKeySetWithSalt(t, "new-vault-secret-456", 0x22)
+			defer ksNew.Zero()
+
+			storeA := NewStore(gitDirA, bareRemote, DefaultVaultBranch)
+			if _, err := storeA.PushRefs(gitDirA, ksOld, recOld, []PushSpec{
+				{Src: "refs/heads/main", Dst: "refs/heads/main"},
+				{Src: "refs/heads/feat/x", Dst: "refs/heads/feat/x"},
+				{Src: "refs/tags/v1.0", Dst: "refs/tags/v1.0"},
+			}); err != nil {
+				t.Fatalf("PushRefs: %v", err)
+			}
+
+			snapBefore, err := storeA.Sync()
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldObjPaths := make(map[string]bool)
+			for p := range snapBefore.Tree {
+				if strings.HasPrefix(p, "objects/") {
+					oldObjPaths[p] = true
+				}
+			}
+
+			var progressCalls int
+			lastDone := 0
+			rep, err := storeA.Rekey(ksOld, ksNew, paramsNew, RekeyOptions{
+				PurgeHistory: purgeHistory,
+				Progress: func(done, total int) {
+					progressCalls++
+					if done < lastDone || done > total {
+						t.Fatalf("non-monotonic progress: done=%d last=%d total=%d", done, lastDone, total)
+					}
+					lastDone = done
+				},
+			})
+			if err != nil {
+				t.Fatalf("Rekey: %v", err)
+			}
+			if rep.ObjectCount != len(oldObjPaths) || rep.RefCount != 3 || progressCalls != rep.ObjectCount || lastDone != rep.ObjectCount {
+				t.Fatalf("unexpected rekey report: %+v calls=%d lastDone=%d", rep, progressCalls, lastDone)
+			}
+
+			storeB := NewStore(gitDirB, bareRemote, DefaultVaultBranch)
+			snapAfter, err := storeB.Sync()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Old key must fail.
+			if _, err := storeB.LoadState(snapAfter, ksOld); !errors.Is(err, ErrWrongKey) {
+				t.Fatalf("expected old key to fail with ErrWrongKey, got %v", err)
+			}
+			// Zero old object paths should remain in the current tree.
+			for p := range snapAfter.Tree {
+				if oldObjPaths[p] {
+					t.Fatalf("old encrypted object path %q still present after rekey", p)
+				}
+			}
+
+			// New key passes VerifyQuick & VerifyFull.
+			qRep, err := storeB.VerifyQuick(snapAfter, ksNew)
+			if err != nil {
+				t.Fatalf("VerifyQuick after rekey: %v", err)
+			}
+			if qRep.Full || qRep.ObjectCount != rep.ObjectCount {
+				t.Fatalf("unexpected VerifyQuick report: %+v", qRep)
+			}
+			fRep, err := storeB.VerifyFull(snapAfter, ksNew, nil)
+			if err != nil {
+				t.Fatalf("VerifyFull after rekey: %v", err)
+			}
+			if !fRep.Full || fRep.ReachableObjects != rep.ObjectCount {
+				t.Fatalf("unexpected VerifyFull report: %+v", fRep)
+			}
+
+			// If purgeHistory=true, bareRemote must have exactly 1 commit.
+			commitCount := runCmd(t, bareRemote, "rev-list", "--count", DefaultVaultBranch)
+			if purgeHistory && commitCount != "1" {
+				t.Fatalf("expected 1 commit on remote after purgeHistory, got %s", commitCount)
+			}
+			if !purgeHistory && commitCount != "2" {
+				t.Fatalf("expected 2 commits on remote after fast-forward rekey, got %s", commitCount)
+			}
+
+			// Bare remote opacity audit: zero plaintext leaks.
+			allRaw := runCmd(t, bareRemote, "cat-file", "--batch-all-objects", "--batch")
+			for _, word := range []string{"secret-one", "secret-two", "Alice", "Commit one", "feat/x", "v1.0"} {
+				if strings.Contains(allRaw, word) {
+					t.Fatalf("opacity leak after rekey: %q", word)
+				}
+			}
+
+			// Fetch into fresh repoB using new key and verify exact OIDs & file contents.
+			stateAfter, err := storeB.LoadState(snapAfter, ksNew)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantTag := stateAfter.Refs["refs/tags/v1.0"]
+			wantMain := stateAfter.Refs["refs/heads/main"]
+			if _, err := storeB.FetchObjects(gitDirB, snapAfter, ksNew, stateAfter.ObjectFormat, []string{wantMain, wantTag}); err != nil {
+				t.Fatalf("FetchObjects with new key: %v", err)
+			}
+			if got := runCmd(t, localB, "cat-file", "-p", wantTag+":b.txt"); got != "secret-two" {
+				t.Fatalf("b.txt content mismatch after rekey: %q", got)
+			}
+		})
+	}
+}
+
+func TestStoreVerifyQuickAndFull(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping vault verify integration test in -short mode")
+	}
+
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "repo")
+	bareRemote := filepath.Join(tmp, "remote.git")
+	if err := gitexec.InitRepo(localDir, "sha1", "main", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, localDir, "config", "user.name", "Alice")
+	runCmd(t, localDir, "config", "user.email", "alice@example.com")
+	if err := os.WriteFile(filepath.Join(localDir, "file.txt"), []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, localDir, "add", "file.txt")
+	runCmd(t, localDir, "commit", "-m", "init")
+
+	gitDir, err := gitexec.GitDir(localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, _, rec := testKeySet(t, "verify-test-passphrase")
+	defer ks.Zero()
+
+	store := NewStore(gitDir, bareRemote, DefaultVaultBranch)
+	if _, err := store.PushRefs(gitDir, ks, rec, []PushSpec{{Src: "refs/heads/main", Dst: "refs/heads/main"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := store.Sync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.VerifyQuick(snap, ks); err != nil {
+		t.Fatalf("VerifyQuick: %v", err)
+	}
+	fullRep, err := store.VerifyFull(snap, ks, nil)
+	if err != nil {
+		t.Fatalf("VerifyFull: %v", err)
+	}
+	if fullRep.ObjectCount != 3 || fullRep.ReachableObjects != 3 || fullRep.OrphanObjects != 0 {
+		t.Fatalf("unexpected full report: %+v", fullRep)
+	}
+
+	// Delete the blob object (not the commit ref target) from remote tree:
+	// VerifyQuick still passes (ref commit exists), VerifyFull MUST fail on broken graph!
+	blobOID, err := gitexec.RevParse(gitDir, "HEAD:file.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobPath := ObjectPath(OpaqueObjectID(ks, blobOID))
+	if _, err := gitexec.FastImportCommit(bareRemote, DefaultVaultBranch, snap.TipOID, nil, []string{blobPath}); err != nil {
+		t.Fatal(err)
+	}
+	snapMissingBlob, err := store.Sync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.VerifyQuick(snapMissingBlob, ks); err != nil {
+		t.Fatalf("expected VerifyQuick to only check ref heads, got %v", err)
+	}
+	if _, err := store.VerifyFull(snapMissingBlob, ks, nil); err == nil || !strings.Contains(err.Error(), "missing referenced object") {
+		t.Fatalf("expected VerifyFull to fail on missing referenced blob, got %v", err)
+	}
+}
+
+func TestRecoverySlotLifecycle(t *testing.T) {
+	ks, params, _ := testKeySet(t, "recovery-slot-pass")
+	defer ks.Zero()
+
+	mk, err := crypto.DeriveMasterKey([]byte("recovery-slot-pass"), params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crypto.ZeroBytes(mk)
+
+	hdr, err := NewHeader(ks, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rk1, err := crypto.GenerateRecoveryKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk2, err := crypto.GenerateRecoveryKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := hdr.SetRecoverySlot(rk1, mk); err != nil {
+		t.Fatalf("SetRecoverySlot: %v", err)
+	}
+	raw, err := hdr.MarshalJSONBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseHeader(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := parsed.RecoverMasterKey(rk1)
+	if err != nil {
+		t.Fatalf("RecoverMasterKey: %v", err)
+	}
+	if !bytes.Equal(recovered, mk) {
+		t.Fatal("recovered master key mismatch")
+	}
+	if _, err := parsed.RecoverMasterKey(rk2); !errors.Is(err, ErrWrongKey) {
+		t.Fatalf("expected ErrWrongKey for wrong recovery key, got %v", err)
+	}
+
+	parsed.ClearRecoverySlot()
+	if _, err := parsed.RecoverMasterKey(rk1); !errors.Is(err, ErrWrongKey) {
+		t.Fatalf("expected ErrWrongKey after ClearRecoverySlot, got %v", err)
+	}
 }

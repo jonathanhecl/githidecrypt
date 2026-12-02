@@ -456,17 +456,31 @@ func ShadowFetch(shadowDir, remoteURL, branch string) (tipOID string, exists boo
 
 // ShadowPush pushes the shadow branch to remoteURL (fast-forward only).
 func ShadowPush(shadowDir, remoteURL, branch string) error {
+	return shadowPush(shadowDir, remoteURL, branch, false)
+}
+
+// ShadowPushForce force-pushes the shadow branch to remoteURL (used by rekey --purge-history).
+func ShadowPushForce(shadowDir, remoteURL, branch string) error {
+	return shadowPush(shadowDir, remoteURL, branch, true)
+}
+
+func shadowPush(shadowDir, remoteURL, branch string, force bool) error {
 	refspec := fmt.Sprintf("refs/heads/%s:refs/heads/%s", branch, branch)
-	cmd := exec.Command("git", "--git-dir="+shadowDir, "push", remoteURL, refspec)
+	args := []string{"--git-dir=" + shadowDir, "push"}
+	if force {
+		args = append(args, "--force")
+	}
+	args = append(args, remoteURL, refspec)
+	cmd := exec.Command("git", args...)
 	cmd.Env = SanitizedEnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		lower := strings.ToLower(msg)
-		if strings.Contains(lower, "non-fast-forward") ||
+		if !force && (strings.Contains(lower, "non-fast-forward") ||
 			strings.Contains(lower, "fetch first") ||
-			strings.Contains(lower, "[rejected]") {
+			strings.Contains(lower, "[rejected]")) {
 			return fmt.Errorf("%w: %s", ErrNonFastForward, msg)
 		}
 		if msg == "" {
