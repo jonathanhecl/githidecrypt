@@ -118,14 +118,20 @@ opaque-remote.git/  (branch: main ONLY)
 Both `githidecrypt` and `git-remote-githidecrypt` must be in your `$PATH` (`git` automatically invokes `git-remote-githidecrypt` when encountering `githidecrypt::` URLs).
 
 ```bash
-# Option A: Install directly via Go (pure Go, zero CGO)
+# Option A: Build and install locally via install.sh (no sudo required -> ~/.local/bin)
+./install.sh
+# System-wide (/usr/local/bin) or uninstall:
+./install.sh --system
+./install.sh --uninstall
+
+# One-liner remote install:
+curl -fsSL https://raw.githubusercontent.com/jonathanhecl/githidecrypt/main/install.sh | sh
+
+# Option B: Install directly via Go (pure Go, zero CGO)
 CGO_ENABLED=0 go install ./cmd/githidecrypt ./cmd/git-remote-githidecrypt
 
-# Option B: Build from source with Make
+# Option C: Build locally or cross-compile static Linux binaries (amd64 & arm64)
 make build
-sudo cp bin/githidecrypt bin/git-remote-githidecrypt /usr/local/bin/
-
-# Option C: Cross-compile static Linux binaries (amd64 & arm64)
 make build-linux
 ```
 
