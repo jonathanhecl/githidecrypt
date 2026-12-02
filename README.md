@@ -115,25 +115,32 @@ opaque-remote.git/  (branch: main ONLY)
 
 ### 1. Install Both Binaries
 
-Both `githidecrypt` and `git-remote-githidecrypt` must be in your `$PATH` (`git` automatically invokes `git-remote-githidecrypt` when encountering `githidecrypt::` URLs).
+**Recommended (One-Liner Install):**
 
 ```bash
-# Option A: Build and install locally via install.sh (no sudo required -> ~/.local/bin)
-./install.sh
-# System-wide (/usr/local/bin) or uninstall:
-./install.sh --system
-./install.sh --uninstall
-
-# One-liner remote install:
 curl -fsSL https://raw.githubusercontent.com/jonathanhecl/githidecrypt/main/install.sh | sh
+```
 
-# Option B: Install directly via Go (pure Go, zero CGO)
+This builds pure-Go (`CGO_ENABLED=0`) binaries and installs both `githidecrypt` and `git-remote-githidecrypt` into `~/.local/bin` without `sudo`. Pass `--system` to install to `/usr/local/bin` (`| sh -s -- --system`) or `--uninstall` to remove them (`| sh -s -- --uninstall`).
+
+<details>
+<summary><strong>Other installation options (local checkout, Go install, cross-compile)</strong></summary>
+
+```bash
+# From a cloned local repository:
+./install.sh              # Installs to ~/.local/bin (no sudo)
+./install.sh --system     # Installs to /usr/local/bin
+./install.sh --uninstall  # Removes both binaries
+
+# Directly via Go (pure Go, zero CGO):
 CGO_ENABLED=0 go install ./cmd/githidecrypt ./cmd/git-remote-githidecrypt
 
-# Option C: Build locally or cross-compile static Linux binaries (amd64 & arm64)
+# Build locally or cross-compile static Linux binaries (amd64 & arm64):
 make build
 make build-linux
 ```
+
+</details>
 
 ### 2. Initialize, Commit, Push, and Clone
 
