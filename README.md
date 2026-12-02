@@ -56,11 +56,16 @@ my-secret-repo/
 ├── .git/
 │   └── githidecrypt/remotes/origin.key  (0600)
 ├── docs/
-│   └── acquisition-plan.md
+│   └── q4/
+│       └── acquisition-plan.md
 ├── secrets/
-│   └── prod.env
+│   └── prod/
+│       └── db.env
 └── src/
-    └── main.go
+    └── auth/
+        └── v2/
+            ├── token.go
+            └── middleware.go
 
 Branches: main, feat/billing, v1.0
 ```
@@ -72,18 +77,22 @@ Branches: main, feat/billing, v1.0
 opaque-remote.git/  (branch: main ONLY)
 ├── vault.json      (Argon2id params + key_check)
 ├── refs.enc        (encrypted branches, tags, HEAD)
-└── objects/
+└── objects/        (256 flat hash-prefix buckets: 00..ff)
     ├── 19/
-    │   └── a8f3...4f.enc   (1 Git object = 1 file)
+    │   ├── a8f3...4f.enc  (encrypted blob or tree)
+    │   └── c09d...7b.enc  (many files per bucket)
     ├── 4c/
-    │   └── e291...91.enc
-    └── d7/
-        └── 04ab...12.enc
+    │   └── e291...91.enc  (encrypted commit)
+    └── ff/
+        └── 04ab...12.enc  (no limit on depth/count)
 ```
 
 </td>
 </tr>
 </table>
+
+> [!NOTE]
+> **`objects/00/` through `objects/ff/` are NOT your folders.** Just like `.git/objects/`, they are 256 fixed 2-hex-digit sharding buckets derived from the first byte of each object's 64-hex `HMAC-SHA256` ID. Your real directories and nested subfolders (`src/auth/v2/`, etc.) are serialized into Git `tree` objects, encrypted like any other object, and distributed evenly across those 256 buckets—so there is no 256-folder limit and arbitrarily deep folder hierarchies remain completely flat and invisible on the remote.
 
 ---
 
