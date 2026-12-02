@@ -741,3 +741,143 @@ func TestStoreHealsShadowWithFailedPushCommitAgainstSHA256Remote(t *testing.T) {
 		t.Fatalf("shadow format = %q (err=%v), want sha256", gotFmt, err)
 	}
 }
+
+func TestStorePushSnapshotReuseStaleLocksAndParallelFetch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping vault parallel push/fetch integration test in -short mode")
+	}
+
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			tmp := t.TempDir()
+			localA := filepath.Join(tmp, "repoA")
+			bareRemote := filepath.Join(tmp, "remote.git")
+			localB := filepath.Join(tmp, "repoB")
+
+			if err := gitexec.InitRepo(localA, format, "main", false); err != nil {
+				t.Fatal(err)
+			}
+			if err := gitexec.InitRepo(bareRemote, format, "main", true); err != nil {
+				t.Fatal(err)
+			}
+			if err := gitexec.InitRepo(localB, format, "main", false); err != nil {
+				t.Fatal(err)
+			}
+
+			runCmd(t, localA, "config", "user.name", "Alice")
+			runCmd(t, localA, "config", "user.email", "alice@example.com")
+			if err := os.WriteFile(filepath.Join(localA, "seed.txt"), []byte("seed\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runCmd(t, localA, "add", ".")
+			runCmd(t, localA, "commit", "-m", "Seed commit")
+
+			gitDirA, err := gitexec.GitDir(localA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gitDirB, err := gitexec.GitDir(localB)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ks, _, rec := testKeySet(t, "parallel-vault-secret-"+format)
+			defer ks.Zero()
+
+			storeA := NewStore(gitDirA, bareRemote, DefaultVaultBranch)
+			if _, err := storeA.PushRefs(gitDirA, ks, rec, []PushSpec{
+				{Src: "refs/heads/main", Dst: "refs/heads/main"},
+			}); err != nil {
+				t.Fatalf("initial PushRefs: %v", err)
+			}
+
+			// Create 60 files in a second commit to exercise parallel streaming push.
+			for i := 0; i < 60; i++ {
+				dir := filepath.Join(localA, fmt.Sprintf("pkg%02d", i%6))
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("file_%02d.txt", i)), []byte(fmt.Sprintf("payload-%d\n", i)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runCmd(t, localA, "add", ".")
+			runCmd(t, localA, "commit", "-m", "Add 60 files")
+
+			// Sync once and capture snapshot + state (mimicking Helper.handleList -> handlePushBatch).
+			snap, err := storeA.Sync()
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := storeA.LoadState(snap, ks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origMainOID := state.Refs["refs/heads/main"]
+
+			// Plant stale lockfiles inside ShadowDir to verify automatic cleanup under shadow lock.
+			if err := os.WriteFile(filepath.Join(storeA.ShadowDir, "HEAD.lock"), []byte("stale"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			staleRefLockDir := filepath.Join(storeA.ShadowDir, "refs", "heads")
+			if err := os.MkdirAll(staleRefLockDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(staleRefLockDir, DefaultVaultBranch+".lock"), []byte("stale"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var progressCount int
+			var statusBuf bytes.Buffer
+			results, err := storeA.PushRefsWithOptions(gitDirA, ks, rec, []PushSpec{
+				{Src: "refs/heads/main", Dst: "refs/heads/main"},
+			}, PushOptions{
+				InitialSnapshot: snap,
+				InitialState:    state,
+				Progress: func(done, total int) {
+					progressCount++
+				},
+				StatusWriter: &statusBuf,
+			})
+			if err != nil {
+				t.Fatalf("PushRefsWithOptions with reused snapshot: %v", err)
+			}
+			if len(results) != 1 || !results[0].OK {
+				t.Fatalf("unexpected push results: %+v", results)
+			}
+			if state.Refs["refs/heads/main"] != origMainOID {
+				t.Fatalf("InitialState was mutated: got %s, want %s", state.Refs["refs/heads/main"], origMainOID)
+			}
+			if progressCount == 0 {
+				t.Fatal("expected Progress callback to be invoked during streaming push")
+			}
+			if _, err := os.Stat(filepath.Join(storeA.ShadowDir, "HEAD.lock")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected stale HEAD.lock to be removed, err=%v", err)
+			}
+			if _, err := os.Stat(filepath.Join(staleRefLockDir, DefaultVaultBranch+".lock")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected stale ref lock to be removed, err=%v", err)
+			}
+
+			// Parallel FetchObjects into repoB + git fsck --full.
+			storeB := NewStore(gitDirB, bareRemote, DefaultVaultBranch)
+			snapB, err := storeB.Sync()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateB, err := storeB.LoadState(snapB, ks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantOID := stateB.Refs["refs/heads/main"]
+			fetched, err := storeB.FetchObjects(gitDirB, snapB, ks, stateB.ObjectFormat, []string{wantOID})
+			if err != nil {
+				t.Fatalf("FetchObjects: %v", err)
+			}
+			if fetched < 60 {
+				t.Fatalf("expected >= 60 fetched objects, got %d", fetched)
+			}
+			runCmd(t, localB, "update-ref", "refs/heads/main", wantOID)
+			runCmd(t, localB, "fsck", "--full")
+		})
+	}
+}

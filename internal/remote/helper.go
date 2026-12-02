@@ -34,6 +34,7 @@ type Helper struct {
 	force            bool
 	dryRun           bool
 	verbosity        int
+	verbositySet     bool
 
 	cachedSnap  *vault.RemoteSnapshot
 	cachedKS    *crypto.KeySet
@@ -64,6 +65,9 @@ func (h *Helper) Run() error {
 
 	if h.VaultBranch == "" {
 		h.VaultBranch = vault.DefaultVaultBranch
+	}
+	if !h.verbositySet {
+		h.verbosity = 1
 	}
 	h.RemoteURL = NormalizeRemoteURL(h.RemoteURL)
 	if h.RemoteURL == "" {
@@ -136,6 +140,7 @@ func (h *Helper) handleOption(bw *bufio.Writer, rest string) error {
 	case "verbosity":
 		if v, err := strconv.Atoi(value); err == nil {
 			h.verbosity = v
+			h.verbositySet = true
 			reply = "ok\n"
 		} else {
 			reply = "error invalid verbosity\n"
@@ -314,9 +319,17 @@ func (h *Helper) handlePushBatch(scanner *bufio.Scanner, bw *bufio.Writer, first
 		return err
 	}
 
+	var statusW io.Writer
+	if h.Err != nil && h.verbosity >= 1 {
+		statusW = h.Err
+	}
+
 	results, err := h.store.PushRefsWithOptions(h.LocalGitDir, ks, rec, specs, vault.PushOptions{
-		Force:  h.force,
-		DryRun: h.dryRun,
+		Force:           h.force,
+		DryRun:          h.dryRun,
+		InitialSnapshot: snap,
+		InitialState:    h.cachedState,
+		StatusWriter:    statusW,
 	})
 	if err != nil {
 		return err

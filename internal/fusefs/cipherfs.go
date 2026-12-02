@@ -78,10 +78,30 @@ type DirEntry struct {
 // CipherFS provides encrypted-at-rest file, directory, filename, and symlink operations
 // over a backing cipher directory. It is safe for concurrent use across goroutines.
 type CipherFS struct {
-	root      string
-	ks        *crypto.KeySet
-	locksMu   sync.Mutex
-	fileLocks map[string]*sync.Mutex
+	root       string
+	ks         *crypto.KeySet
+	locksMu    sync.Mutex
+	inodeLocks map[fileLockKey]*refMutex
+	dirIVMu    sync.RWMutex
+	dirIVCache map[string][]byte
+}
+
+type refMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// CipherFile is an open handle to an encrypted backing file. It keeps the underlying
+// file descriptor and file ID cached across reads/writes and preserves POSIX semantics
+// across Rename and Unlink.
+type CipherFile struct {
+	cfs        *CipherFS
+	f          *os.File
+	lockKey    fileLockKey
+	mu         *sync.Mutex
+	fileID     []byte
+	appendMode bool
+	closed     bool
 }
 
 // IsInternalFile reports whether name is githidecrypt FUSE metadata hidden from the plaintext view.
@@ -147,9 +167,10 @@ func NewCipherFS(cipherDir string, ks *crypto.KeySet) (*CipherFS, error) {
 		}
 	}
 	return &CipherFS{
-		root:      absRoot,
-		ks:        ks,
-		fileLocks: make(map[string]*sync.Mutex),
+		root:       absRoot,
+		ks:         ks,
+		inodeLocks: make(map[fileLockKey]*refMutex),
+		dirIVCache: make(map[string][]byte),
 	}, nil
 }
 
@@ -158,16 +179,29 @@ func (c *CipherFS) BackingRoot() string {
 	return c.root
 }
 
-func (c *CipherFS) lockPath(relPath string) *sync.Mutex {
-	clean := cleanRelPath(relPath)
+func (c *CipherFS) acquireInodeLock(key fileLockKey) *sync.Mutex {
 	c.locksMu.Lock()
 	defer c.locksMu.Unlock()
-	mu, ok := c.fileLocks[clean]
+	rm, ok := c.inodeLocks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		c.fileLocks[clean] = mu
+		rm = &refMutex{}
+		c.inodeLocks[key] = rm
 	}
-	return mu
+	rm.refs++
+	return &rm.mu
+}
+
+func (c *CipherFS) releaseInodeLock(key fileLockKey) {
+	c.locksMu.Lock()
+	defer c.locksMu.Unlock()
+	rm, ok := c.inodeLocks[key]
+	if !ok {
+		return
+	}
+	rm.refs--
+	if rm.refs <= 0 {
+		delete(c.inodeLocks, key)
+	}
 }
 
 // PlainSize converts a backing ciphertext file size to its plaintext byte size in O(1).
@@ -268,7 +302,7 @@ func (c *CipherFS) ResolveCipherPath(relPath string) (cipherPath string, sidecar
 	parts := strings.Split(clean, "/")
 	curDir := c.root
 	for i, part := range parts {
-		dirIV, err := readDirIV(curDir)
+		dirIV, err := c.readDirIV(curDir)
 		if err != nil {
 			return "", "", err
 		}
@@ -306,7 +340,7 @@ func (c *CipherFS) resolveParent(relPath string) (parentDir string, baseName str
 	if err != nil {
 		return "", "", nil, err
 	}
-	dirIV, err = readDirIV(parentDir)
+	dirIV, err = c.readDirIV(parentDir)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -353,7 +387,7 @@ func (c *CipherFS) ReadDir(relPath string) ([]DirEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	dirIV, err := readDirIV(cipherDir)
+	dirIV, err := c.readDirIV(cipherDir)
 	if err != nil {
 		return nil, err
 	}
@@ -386,50 +420,164 @@ func (c *CipherFS) ReadDir(relPath string) ([]DirEntry, error) {
 	return out, nil
 }
 
-// CreateFile creates and initializes a new encrypted file with a random 16-byte file ID header.
-func (c *CipherFS) CreateFile(relPath string, mode os.FileMode) error {
-	mu := c.lockPath(relPath)
-	mu.Lock()
-	defer mu.Unlock()
-
+// OpenFile opens or creates an encrypted file with POSIX flags (honoring O_CREAT,
+// O_EXCL, O_TRUNC, and O_APPEND) and returns an open CipherFile handle.
+func (c *CipherFS) OpenFile(relPath string, flags int, mode os.FileMode) (*CipherFile, error) {
 	parentDir, baseName, dirIV, err := c.resolveParent(relPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	diskName, sidecarName, encToken, err := c.EncryptName(dirIV, baseName)
 	if err != nil {
-		return err
-	}
-	if mode == 0 {
-		mode = 0o644
+		return nil, err
 	}
 	cipherPath := filepath.Join(parentDir, diskName)
-	f, err := os.OpenFile(cipherPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, mode.Perm())
+
+	wantCreate := flags&os.O_CREATE != 0
+	wantTrunc := flags&os.O_TRUNC != 0
+	appendMode := flags&os.O_APPEND != 0
+	accMode := flags & (os.O_WRONLY | os.O_RDWR)
+	writable := accMode != os.O_RDONLY
+
+	backingFlags := flags &^ (os.O_APPEND | os.O_TRUNC)
+	if accMode == os.O_WRONLY {
+		// Block AEAD writes must be able to read the file header and partial blocks.
+		backingFlags = (backingFlags &^ os.O_WRONLY) | os.O_RDWR
+	}
+
+	var perm os.FileMode
+	if wantCreate {
+		if mode == 0 {
+			perm = 0o644
+		} else {
+			perm = mode.Perm()
+		}
+	}
+
+	f, err := os.OpenFile(cipherPath, backingFlags, perm)
+	if err != nil {
+		return nil, err
+	}
+
+	if wantCreate && sidecarName != "" {
+		if err := os.WriteFile(filepath.Join(parentDir, sidecarName), []byte(encToken), 0o600); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+
+	lockKey := fileLockKeyForStat(st, cipherPath)
+	mu := c.acquireInodeLock(lockKey)
+
+	cf := &CipherFile{
+		cfs:        c,
+		f:          f,
+		lockKey:    lockKey,
+		mu:         mu,
+		appendMode: appendMode,
+	}
+
+	mu.Lock()
+	var initErr error
+	if wantTrunc {
+		if st.Size() >= FileHeaderSize {
+			initErr = cf.ensureHeaderLocked(false)
+			if initErr == nil {
+				initErr = f.Truncate(FileHeaderSize)
+			}
+		} else if writable {
+			if st.Size() > 0 {
+				initErr = f.Truncate(0)
+			}
+			if initErr == nil {
+				initErr = cf.ensureHeaderLocked(true)
+			}
+		}
+	} else if st.Size() == 0 && writable {
+		initErr = cf.ensureHeaderLocked(true)
+	} else if st.Size() > 0 {
+		initErr = cf.ensureHeaderLocked(false)
+	}
+	mu.Unlock()
+
+	if initErr != nil {
+		_ = cf.Close()
+		return nil, initErr
+	}
+	return cf, nil
+}
+
+func (cf *CipherFile) ensureHeaderLocked(allowInit bool) error {
+	if len(cf.fileID) == FileIDSize {
+		return nil
+	}
+	id, err := readOrInitFileHeader(cf.f, allowInit)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
-	var hdr [FileHeaderSize]byte
-	copy(hdr[:4], fileMagic[:])
-	hdr[4] = FileVersion
-	if _, err := rand.Read(hdr[5:FileHeaderSize]); err != nil {
-		return err
-	}
-	if _, err := f.WriteAt(hdr[:], 0); err != nil {
-		return err
-	}
-
-	if sidecarName != "" {
-		if err := os.WriteFile(filepath.Join(parentDir, sidecarName), []byte(encToken), 0o600); err != nil {
-			return err
-		}
-	}
+	cf.fileID = id
 	return nil
 }
 
-// ReadAt reads up to len(dst) plaintext bytes from relPath starting at off.
-func (c *CipherFS) ReadAt(relPath string, dst []byte, off int64) (int, error) {
+// File returns the underlying backing *os.File.
+func (cf *CipherFile) File() *os.File {
+	return cf.f
+}
+
+// Stat returns the backing FileInfo for the open handle.
+func (cf *CipherFile) Stat() (os.FileInfo, error) {
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	if cf.closed {
+		return nil, os.ErrClosed
+	}
+	return cf.f.Stat()
+}
+
+// Chmod updates permissions on the open handle.
+func (cf *CipherFile) Chmod(mode os.FileMode) error {
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	if cf.closed {
+		return os.ErrClosed
+	}
+	return cf.f.Chmod(mode)
+}
+
+// Sync flushes modified backing file data to disk.
+func (cf *CipherFile) Sync() error {
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	if cf.closed {
+		return os.ErrClosed
+	}
+	return cf.f.Sync()
+}
+
+// Close closes the backing file descriptor and releases the per-inode lock reference.
+// It is safe to call Close multiple times.
+func (cf *CipherFile) Close() error {
+	cf.mu.Lock()
+	if cf.closed {
+		cf.mu.Unlock()
+		return nil
+	}
+	cf.closed = true
+	err := cf.f.Close()
+	cf.mu.Unlock()
+
+	cf.cfs.releaseInodeLock(cf.lockKey)
+	return err
+}
+
+// ReadAt reads up to len(dst) plaintext bytes from the open CipherFile starting at off.
+func (cf *CipherFile) ReadAt(dst []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, os.ErrInvalid
 	}
@@ -437,21 +585,13 @@ func (c *CipherFS) ReadAt(relPath string, dst []byte, off int64) (int, error) {
 		return 0, nil
 	}
 
-	mu := c.lockPath(relPath)
-	mu.Lock()
-	defer mu.Unlock()
-
-	cipherPath, _, err := c.ResolveCipherPath(relPath)
-	if err != nil {
-		return 0, err
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	if cf.closed {
+		return 0, os.ErrClosed
 	}
-	f, err := os.Open(cipherPath)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
 
-	st, err := f.Stat()
+	st, err := cf.f.Stat()
 	if err != nil {
 		return 0, err
 	}
@@ -462,8 +602,7 @@ func (c *CipherFS) ReadAt(relPath string, dst []byte, off int64) (int, error) {
 	if off >= plainSize {
 		return 0, io.EOF
 	}
-	fileID, err := readOrInitFileHeader(f, false)
-	if err != nil {
+	if err := cf.ensureHeaderLocked(false); err != nil {
 		return 0, err
 	}
 
@@ -478,7 +617,7 @@ func (c *CipherFS) ReadAt(relPath string, dst []byte, off int64) (int, error) {
 		blockIdx := uint64(curOff / PlainBlockSize)
 		inBlock := int(curOff % PlainBlockSize)
 
-		plainBlock, err := c.readBlock(f, fileID, blockIdx, plainSize)
+		plainBlock, err := cf.cfs.readBlock(cf.f, cf.fileID, blockIdx, plainSize)
 		if err != nil {
 			return totalRead, err
 		}
@@ -499,31 +638,23 @@ func (c *CipherFS) ReadAt(relPath string, dst []byte, off int64) (int, error) {
 	return totalRead, nil
 }
 
-// WriteAt encrypts and writes data into relPath at plaintext offset off.
-func (c *CipherFS) WriteAt(relPath string, data []byte, off int64) (int, error) {
+// WriteAt encrypts and writes data into the open CipherFile at plaintext offset off
+// (or at the current EOF when opened with O_APPEND).
+func (cf *CipherFile) WriteAt(data []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, os.ErrInvalid
 	}
 
-	mu := c.lockPath(relPath)
-	mu.Lock()
-	defer mu.Unlock()
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	if cf.closed {
+		return 0, os.ErrClosed
+	}
 
-	cipherPath, _, err := c.ResolveCipherPath(relPath)
-	if err != nil {
+	if err := cf.ensureHeaderLocked(true); err != nil {
 		return 0, err
 	}
-	f, err := os.OpenFile(cipherPath, os.O_RDWR, 0)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-
-	fileID, err := readOrInitFileHeader(f, true)
-	if err != nil {
-		return 0, err
-	}
-	st, err := f.Stat()
+	st, err := cf.f.Stat()
 	if err != nil {
 		return 0, err
 	}
@@ -532,8 +663,12 @@ func (c *CipherFS) WriteAt(relPath string, data []byte, off int64) (int, error) 
 		return 0, err
 	}
 
+	if cf.appendMode {
+		off = plainSize
+	}
+
 	if off > plainSize {
-		if err := c.extendWithZeros(f, fileID, plainSize, off); err != nil {
+		if err := cf.cfs.extendWithZeros(cf.f, cf.fileID, plainSize, off); err != nil {
 			return 0, err
 		}
 		plainSize = off
@@ -553,13 +688,18 @@ func (c *CipherFS) WriteAt(relPath string, data []byte, off int64) (int, error) 
 			take = len(data) - written
 		}
 
-		blockPlain, err := c.readBlockForModify(f, fileID, blockIdx, plainSize, inBlock+take)
-		if err != nil {
-			return written, err
+		var blockPlain []byte
+		if inBlock == 0 && (take == PlainBlockSize || curOff+int64(take) >= plainSize) {
+			blockPlain = data[written : written+take]
+		} else {
+			blockPlain, err = cf.cfs.readBlockForModify(cf.f, cf.fileID, blockIdx, plainSize, inBlock+take)
+			if err != nil {
+				return written, err
+			}
+			copy(blockPlain[inBlock:inBlock+take], data[written:written+take])
 		}
-		copy(blockPlain[inBlock:inBlock+take], data[written:written+take])
 
-		if err := c.writeBlock(f, fileID, blockIdx, blockPlain); err != nil {
+		if err := cf.cfs.writeBlock(cf.f, cf.fileID, blockIdx, blockPlain); err != nil {
 			return written, err
 		}
 		if curOff+int64(take) > plainSize {
@@ -570,33 +710,33 @@ func (c *CipherFS) WriteAt(relPath string, data []byte, off int64) (int, error) 
 	return written, nil
 }
 
-// Truncate resizes relPath to plaintext byte length size.
-func (c *CipherFS) Truncate(relPath string, size int64) error {
+// Truncate resizes the open CipherFile to plaintext byte length size.
+func (cf *CipherFile) Truncate(size int64) error {
 	if size < 0 {
 		return os.ErrInvalid
 	}
 
-	mu := c.lockPath(relPath)
-	mu.Lock()
-	defer mu.Unlock()
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	if cf.closed {
+		return os.ErrClosed
+	}
 
-	cipherPath, _, err := c.ResolveCipherPath(relPath)
+	st, err := cf.f.Stat()
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(cipherPath, os.O_RDWR, 0)
-	if err != nil {
+	if st.Size() == 0 && size == 0 {
+		return nil
+	}
+	if err := cf.ensureHeaderLocked(true); err != nil {
 		return err
 	}
-	defer f.Close()
-
-	fileID, err := readOrInitFileHeader(f, true)
-	if err != nil {
-		return err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		return err
+	if st.Size() == 0 {
+		st, err = cf.f.Stat()
+		if err != nil {
+			return err
+		}
 	}
 	curSize, err := PlainSize(st.Size())
 	if err != nil {
@@ -607,27 +747,78 @@ func (c *CipherFS) Truncate(relPath string, size int64) error {
 		return nil
 	}
 	if size > curSize {
-		return c.extendWithZeros(f, fileID, curSize, size)
+		return cf.cfs.extendWithZeros(cf.f, cf.fileID, curSize, size)
 	}
 
 	// Shrinking file.
 	if size == 0 {
-		return f.Truncate(FileHeaderSize)
+		return cf.f.Truncate(FileHeaderSize)
 	}
 	lastIdx := uint64((size - 1) / PlainBlockSize)
 	rem := int(size % PlainBlockSize)
 	if rem == 0 {
 		rem = PlainBlockSize
 	}
-	blockPlain, err := c.readBlock(f, fileID, lastIdx, curSize)
+	blockPlain, err := cf.cfs.readBlock(cf.f, cf.fileID, lastIdx, curSize)
 	if err != nil {
 		return err
 	}
-	if err := c.writeBlock(f, fileID, lastIdx, blockPlain[:rem]); err != nil {
+	if err := cf.cfs.writeBlock(cf.f, cf.fileID, lastIdx, blockPlain[:rem]); err != nil {
 		return err
 	}
 	newCipherSize := int64(FileHeaderSize) + int64(lastIdx)*CipherBlockSize + int64(rem+BlockOverhead)
-	return f.Truncate(newCipherSize)
+	return cf.f.Truncate(newCipherSize)
+}
+
+// CreateFile creates and initializes a new encrypted file with a random 16-byte file ID header.
+func (c *CipherFS) CreateFile(relPath string, mode os.FileMode) error {
+	cf, err := c.OpenFile(relPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	return cf.Close()
+}
+
+// ReadAt reads up to len(dst) plaintext bytes from relPath starting at off.
+func (c *CipherFS) ReadAt(relPath string, dst []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, os.ErrInvalid
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	cf, err := c.OpenFile(relPath, os.O_RDONLY, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer cf.Close()
+	return cf.ReadAt(dst, off)
+}
+
+// WriteAt encrypts and writes data into relPath at plaintext offset off.
+func (c *CipherFS) WriteAt(relPath string, data []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, os.ErrInvalid
+	}
+	cf, err := c.OpenFile(relPath, os.O_RDWR, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer cf.Close()
+	return cf.WriteAt(data, off)
+}
+
+// Truncate resizes relPath to plaintext byte length size.
+func (c *CipherFS) Truncate(relPath string, size int64) error {
+	if size < 0 {
+		return os.ErrInvalid
+	}
+	cf, err := c.OpenFile(relPath, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer cf.Close()
+	return cf.Truncate(size)
 }
 
 func (c *CipherFS) extendWithZeros(f *os.File, fileID []byte, curSize, targetSize int64) error {
@@ -772,10 +963,12 @@ func (c *CipherFS) Mkdir(relPath string, mode os.FileMode) error {
 	if err := os.Mkdir(dirPath, mode.Perm()|0o700); err != nil {
 		return err
 	}
-	if err := writeDirIV(dirPath); err != nil {
+	iv, err := writeDirIVBytes(dirPath)
+	if err != nil {
 		_ = os.Remove(dirPath)
 		return err
 	}
+	c.cacheDirIV(dirPath, iv)
 	if sidecarName != "" {
 		if err := os.WriteFile(filepath.Join(parentDir, sidecarName), []byte(encToken), 0o600); err != nil {
 			return err
@@ -808,6 +1001,7 @@ func (c *CipherFS) Rmdir(relPath string) error {
 	if err := os.Remove(cipherPath); err != nil {
 		return err
 	}
+	c.invalidateDirIV(cipherPath)
 	if sidecarPath != "" {
 		_ = os.Remove(sidecarPath)
 	}
@@ -832,6 +1026,12 @@ func (c *CipherFS) Unlink(relPath string) error {
 // Rename atomically renames or moves oldRel to newRel, re-encrypting the basename under
 // the destination directory's dirIV and replacing an existing destination if present.
 func (c *CipherFS) Rename(oldRel, newRel string) error {
+	return c.RenameWithFlags(oldRel, newRel, false)
+}
+
+// RenameWithFlags renames or moves oldRel to newRel; when noReplace is true, it fails
+// with os.ErrExist if newRel already exists.
+func (c *CipherFS) RenameWithFlags(oldRel, newRel string, noReplace bool) error {
 	oldCipher, oldSidecar, err := c.ResolveCipherPath(oldRel)
 	if err != nil {
 		return err
@@ -845,6 +1045,13 @@ func (c *CipherFS) Rename(oldRel, newRel string) error {
 		return err
 	}
 	newCipher := filepath.Join(newParent, newDisk)
+	if noReplace {
+		if _, err := os.Lstat(newCipher); err == nil {
+			return os.ErrExist
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	var newSidecar string
 	if newSidecarName != "" {
 		newSidecar = filepath.Join(newParent, newSidecarName)
@@ -859,6 +1066,8 @@ func (c *CipherFS) Rename(oldRel, newRel string) error {
 		}
 		return err
 	}
+	c.invalidateDirIV(oldCipher)
+	c.invalidateDirIV(newCipher)
 	if oldSidecar != "" && oldSidecar != newSidecar {
 		_ = os.Remove(oldSidecar)
 	}
@@ -959,22 +1168,67 @@ func (c *CipherFS) Chtimes(relPath string, atime, mtime time.Time) error {
 	return os.Chtimes(cipherPath, atime, mtime)
 }
 
-func writeDirIV(dirPath string) error {
+func writeDirIVBytes(dirPath string) ([]byte, error) {
 	iv := make([]byte, dirIVLen)
 	if _, err := rand.Read(iv); err != nil {
-		return err
+		return nil, err
 	}
-	return os.WriteFile(filepath.Join(dirPath, DirIVFile), iv, 0o600)
+	if err := os.WriteFile(filepath.Join(dirPath, DirIVFile), iv, 0o600); err != nil {
+		return nil, err
+	}
+	return iv, nil
 }
 
-func readDirIV(dirPath string) ([]byte, error) {
-	iv, err := os.ReadFile(filepath.Join(dirPath, DirIVFile))
+func writeDirIV(dirPath string) error {
+	_, err := writeDirIVBytes(dirPath)
+	return err
+}
+
+func (c *CipherFS) cacheDirIV(dirPath string, iv []byte) {
+	clean := filepath.Clean(dirPath)
+	ivCopy := append([]byte(nil), iv...)
+	c.dirIVMu.Lock()
+	c.dirIVCache[clean] = ivCopy
+	c.dirIVMu.Unlock()
+}
+
+func (c *CipherFS) invalidateDirIV(cipherPath string) {
+	clean := filepath.Clean(cipherPath)
+	prefix := clean + string(filepath.Separator)
+	c.dirIVMu.Lock()
+	delete(c.dirIVCache, clean)
+	for k := range c.dirIVCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.dirIVCache, k)
+		}
+	}
+	c.dirIVMu.Unlock()
+}
+
+func (c *CipherFS) readDirIV(dirPath string) ([]byte, error) {
+	clean := filepath.Clean(dirPath)
+	c.dirIVMu.RLock()
+	if iv, ok := c.dirIVCache[clean]; ok {
+		c.dirIVMu.RUnlock()
+		return iv, nil
+	}
+	c.dirIVMu.RUnlock()
+
+	iv, err := os.ReadFile(filepath.Join(clean, DirIVFile))
 	if err != nil {
 		return nil, err
 	}
 	if len(iv) != dirIVLen {
-		return nil, fmt.Errorf("fusefs: invalid diriv length %d in %s", len(iv), dirPath)
+		return nil, fmt.Errorf("fusefs: invalid diriv length %d in %s", len(iv), clean)
 	}
+
+	c.dirIVMu.Lock()
+	if cached, ok := c.dirIVCache[clean]; ok {
+		c.dirIVMu.Unlock()
+		return cached, nil
+	}
+	c.dirIVCache[clean] = iv
+	c.dirIVMu.Unlock()
 	return iv, nil
 }
 

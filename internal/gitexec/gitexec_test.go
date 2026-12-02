@@ -507,3 +507,63 @@ func TestCommitMetaFormattingAndConfig(t *testing.T) {
 		t.Fatalf("commit meta log = %v, want %v", lines, want)
 	}
 }
+
+func TestWriteLooseObject(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping git loose object integration test in -short mode")
+	}
+
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			tmp := t.TempDir()
+			repoDir := filepath.Join(tmp, "repo")
+			if err := InitRepo(repoDir, format, "main", false); err != nil {
+				t.Fatal(err)
+			}
+			gitDir, err := GitDir(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			blobData := []byte("loose object pure go zlib payload\x00\xff\n")
+			blobOID, err := WriteLooseObject(gitDir, format, "blob", blobData)
+			if err != nil {
+				t.Fatalf("WriteLooseObject blob: %v", err)
+			}
+			// Idempotent second write must return identical OID.
+			blobOID2, err := WriteLooseObject(gitDir, format, "blob", blobData)
+			if err != nil || blobOID2 != blobOID {
+				t.Fatalf("second WriteLooseObject got (%q, %v), want %q", blobOID2, err, blobOID)
+			}
+
+			oidBytes, err := hex.DecodeString(blobOID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var treeBuf bytes.Buffer
+			treeBuf.WriteString("100644 hello.bin\x00")
+			treeBuf.Write(oidBytes)
+			treeOID, err := WriteLooseObject(gitDir, format, "tree", treeBuf.Bytes())
+			if err != nil {
+				t.Fatalf("WriteLooseObject tree: %v", err)
+			}
+
+			commitData := []byte("tree " + treeOID + "\nauthor Alice <alice@example.com> 1700000000 +0000\ncommitter Alice <alice@example.com> 1700000000 +0000\n\nloose commit\n")
+			commitOID, err := WriteLooseObject(gitDir, format, "commit", commitData)
+			if err != nil {
+				t.Fatalf("WriteLooseObject commit: %v", err)
+			}
+
+			if _, err := runGit("", gitDir, nil, "update-ref", "refs/heads/main", commitOID); err != nil {
+				t.Fatal(err)
+			}
+			gotBlob, err := runGit("", gitDir, nil, "cat-file", "blob", blobOID)
+			if err != nil || !bytes.Equal(gotBlob, blobData) {
+				t.Fatalf("cat-file blob mismatch: err=%v len=%d", err, len(gotBlob))
+			}
+			if _, err := runGit("", gitDir, nil, "fsck", "--full"); err != nil {
+				t.Fatalf("git fsck --full failed: %v", err)
+			}
+		})
+	}
+}

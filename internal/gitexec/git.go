@@ -3,8 +3,13 @@ package gitexec
 import (
 	"bufio"
 	"bytes"
+	"compress/zlib"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
@@ -502,6 +507,83 @@ func HashObjectWrite(gitDir, objType string, content []byte) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// WriteLooseObject writes a Git loose object directly to gitDir/objects/xx/yyyy...
+// using pure Go zlib compression without spawning a git subprocess.
+func WriteLooseObject(gitDir, objectFormat, objType string, content []byte) (string, error) {
+	switch objType {
+	case "blob", "tree", "commit", "tag":
+	default:
+		return "", fmt.Errorf("gitexec: unsupported object type %q", objType)
+	}
+
+	var h hash.Hash
+	switch strings.ToLower(strings.TrimSpace(objectFormat)) {
+	case "", "sha1":
+		h = sha1.New()
+	case "sha256":
+		h = sha256.New()
+	default:
+		return "", fmt.Errorf("gitexec: unsupported object format %q", objectFormat)
+	}
+
+	header := fmt.Sprintf("%s %d\x00", objType, len(content))
+	_, _ = io.WriteString(h, header)
+	_, _ = h.Write(content)
+	oid := hex.EncodeToString(h.Sum(nil))
+
+	objDir := filepath.Join(gitDir, "objects", oid[:2])
+	objPath := filepath.Join(objDir, oid[2:])
+	if _, err := os.Stat(objPath); err == nil {
+		return oid, nil
+	}
+
+	if err := os.MkdirAll(objDir, 0o755); err != nil {
+		return "", fmt.Errorf("gitexec: mkdir %s: %w", objDir, err)
+	}
+
+	tmp, err := os.CreateTemp(objDir, "tmp_obj_*")
+	if err != nil {
+		return "", fmt.Errorf("gitexec: create temp object in %s: %w", objDir, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	zw := zlib.NewWriter(tmp)
+	if _, err := io.WriteString(zw, header); err != nil {
+		_ = zw.Close()
+		_ = tmp.Close()
+		return "", fmt.Errorf("gitexec: zlib write header: %w", err)
+	}
+	if _, err := zw.Write(content); err != nil {
+		_ = zw.Close()
+		_ = tmp.Close()
+		return "", fmt.Errorf("gitexec: zlib write content: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("gitexec: zlib close: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("gitexec: close temp object: %w", err)
+	}
+	if err := os.Chmod(tmpName, 0o444); err != nil {
+		return "", fmt.Errorf("gitexec: chmod temp object: %w", err)
+	}
+	if err := os.Rename(tmpName, objPath); err != nil {
+		if _, statErr := os.Stat(objPath); statErr == nil {
+			return oid, nil
+		}
+		return "", fmt.Errorf("gitexec: rename object %s: %w", objPath, err)
+	}
+	cleanup = false
+	return oid, nil
 }
 
 // LsTreeRecursive lists all blob entries under treeish in gitDir as map[path]blobOID.

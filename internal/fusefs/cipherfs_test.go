@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jonathanhecl/githidecrypt/internal/crypto"
@@ -371,4 +372,201 @@ func TestCipherFSDirectoriesNamesLinksAndOpacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCipherFSOpenFilePOSIXFlagsAndHandles(t *testing.T) {
+	cipherDir := filepath.Join(t.TempDir(), "cipher")
+	ks, params := testFuseKeySet(t, "fuse-posix-openfile-secret")
+	defer ks.Zero()
+
+	if err := InitCipherDir(cipherDir, ks, params); err != nil {
+		t.Fatal(err)
+	}
+	cfs, err := NewCipherFS(cipherDir, ks)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("O_EXCL-atomic-lockfile", func(t *testing.T) {
+		cf, err := cfs.OpenFile(".git/index.lock", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		// Parent .git doesn't exist yet -> must fail with ErrNotExist.
+		if err == nil {
+			_ = cf.Close()
+			t.Fatal("expected OpenFile without parent dir to fail")
+		}
+		if err := cfs.Mkdir(".git", 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cf, err = cfs.OpenFile(".git/index.lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			t.Fatalf("first O_CREATE|O_EXCL: %v", err)
+		}
+		if _, err := cf.WriteAt([]byte("lock-holder"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := cf.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Double close must be a safe no-op.
+		if err := cf.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+
+		// Second O_CREATE|O_EXCL must fail with os.ErrExist without clobbering existing data.
+		if cf2, err := cfs.OpenFile(".git/index.lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); !errors.Is(err, os.ErrExist) {
+			if cf2 != nil {
+				_ = cf2.Close()
+			}
+			t.Fatalf("expected ErrExist on second O_CREATE|O_EXCL, got %v", err)
+		}
+		buf := make([]byte, len("lock-holder"))
+		if _, err := cfs.ReadAt(".git/index.lock", buf, 0); err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+		if string(buf) != "lock-holder" {
+			t.Fatalf("existing lockfile content clobbered: %q", string(buf))
+		}
+	})
+
+	t.Run("O_WRONLY-0444-loose-object-pattern", func(t *testing.T) {
+		cf, err := cfs.OpenFile("loose.obj", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o444)
+		if err != nil {
+			t.Fatalf("OpenFile 0444 O_WRONLY|O_CREATE|O_EXCL: %v", err)
+		}
+		payload := bytes.Repeat([]byte{0xab}, PlainBlockSize+123)
+		if _, err := cf.WriteAt(payload, 0); err != nil {
+			_ = cf.Close()
+			t.Fatalf("WriteAt on 0444 handle: %v", err)
+		}
+		if err := cf.Sync(); err != nil {
+			_ = cf.Close()
+			t.Fatal(err)
+		}
+		if err := cf.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		got := make([]byte, len(payload))
+		if _, err := cfs.ReadAt("loose.obj", got, 0); err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatal("0444 loose object content mismatch")
+		}
+	})
+
+	t.Run("O_APPEND-and-full-block-fast-path", func(t *testing.T) {
+		cf, err := cfs.OpenFile("append.dat", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		initial := bytes.Repeat([]byte("X"), PlainBlockSize*2+50)
+		if _, err := cf.WriteAt(initial, 0); err != nil {
+			_ = cf.Close()
+			t.Fatal(err)
+		}
+		// Full-block overwrite on block 0 + trailing partial overwrite reaching past block 2?
+		// Test partial overwrite inside block 0 preserving bytes after it.
+		if _, err := cf.WriteAt([]byte("MIDDLE"), 100); err != nil {
+			_ = cf.Close()
+			t.Fatal(err)
+		}
+		if err := cf.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		cfApp, err := cfs.OpenFile("append.dat", os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cfApp.WriteAt([]byte("-TAIL"), 0); err != nil {
+			_ = cfApp.Close()
+			t.Fatal(err)
+		}
+		if err := cfApp.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		want := append([]byte(nil), initial...)
+		copy(want[100:], "MIDDLE")
+		want = append(want, []byte("-TAIL")...)
+		got := make([]byte, len(want))
+		if _, err := cfs.ReadAt("append.dat", got, 0); err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatal("append / block overwrite mismatch")
+		}
+	})
+
+	t.Run("unlinked-and-renamed-open-handle-and-noreplace", func(t *testing.T) {
+		cf, err := cfs.OpenFile("ephemeral.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cf.Close()
+		if _, err := cf.WriteAt([]byte("initial"), 0); err != nil {
+			t.Fatal(err)
+		}
+
+		// Rename while open.
+		if err := cfs.Rename("ephemeral.txt", "renamed.txt"); err != nil {
+			t.Fatal(err)
+		}
+		// Create another file to verify RenameWithFlags(..., noReplace=true).
+		if err := cfs.CreateFile("existing.txt", 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfs.RenameWithFlags("renamed.txt", "existing.txt", true); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected ErrExist for noReplace rename, got %v", err)
+		}
+
+		// Unlink while open: open handle must still work.
+		if err := cfs.Unlink("renamed.txt"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cf.WriteAt([]byte("-after-unlink"), int64(len("initial"))); err != nil {
+			t.Fatalf("WriteAt on unlinked open handle: %v", err)
+		}
+		buf := make([]byte, len("initial-after-unlink"))
+		n, err := cf.ReadAt(buf, 0)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("ReadAt on unlinked open handle: %v", err)
+		}
+		if string(buf[:n]) != "initial-after-unlink" {
+			t.Fatalf("unlinked handle read = %q", string(buf[:n]))
+		}
+	})
+
+	t.Run("concurrent-inode-locks-drain-cleanly", func(t *testing.T) {
+		if err := cfs.CreateFile("shared.bin", 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				cf, err := cfs.OpenFile("shared.bin", os.O_RDWR, 0)
+				if err != nil {
+					t.Errorf("worker %d OpenFile: %v", id, err)
+					return
+				}
+				defer cf.Close()
+				msg := []byte{byte('A' + id), byte('a' + id)}
+				if _, err := cf.WriteAt(msg, int64(id*1024)); err != nil {
+					t.Errorf("worker %d WriteAt: %v", id, err)
+				}
+			}(i)
+		}
+		wg.Wait()
+
+		cfs.locksMu.Lock()
+		remaining := len(cfs.inodeLocks)
+		cfs.locksMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("expected inodeLocks map to drain to 0 after closes, got %d", remaining)
+		}
+	})
 }

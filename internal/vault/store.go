@@ -6,12 +6,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jonathanhecl/githidecrypt/internal/crypto"
 	"github.com/jonathanhecl/githidecrypt/internal/gitexec"
@@ -29,10 +32,14 @@ type PushSpec struct {
 	Force bool
 }
 
-// PushOptions controls push validation and execution.
+// PushOptions controls push validation, snapshot reuse, and progress reporting.
 type PushOptions struct {
-	Force  bool
-	DryRun bool
+	Force           bool
+	DryRun          bool
+	InitialSnapshot *RemoteSnapshot
+	InitialState    *RefState
+	Progress        ProgressFunc
+	StatusWriter    io.Writer
 }
 
 // PushResult reports the outcome of a single pushed destination ref.
@@ -119,6 +126,30 @@ func alternateObjectFormat(cur string) string {
 	return "sha256"
 }
 
+func (s *Store) cleanStaleShadowLocks() {
+	if s.ShadowDir == "" {
+		return
+	}
+	if _, err := os.Stat(s.ShadowDir); err != nil {
+		return
+	}
+	for _, name := range []string{"HEAD.lock", "packed-refs.lock", "config.lock", "shallow.lock"} {
+		_ = os.Remove(filepath.Join(s.ShadowDir, name))
+	}
+	refsDir := filepath.Join(s.ShadowDir, "refs")
+	if _, err := os.Stat(refsDir); err == nil {
+		_ = filepath.WalkDir(refsDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || d == nil {
+				return nil
+			}
+			if !d.IsDir() && strings.HasSuffix(d.Name(), ".lock") {
+				_ = os.Remove(path)
+			}
+			return nil
+		})
+	}
+}
+
 func (s *Store) recreateShadow(objectFormat string) error {
 	if err := os.RemoveAll(s.ShadowDir); err != nil {
 		return err
@@ -130,6 +161,10 @@ func (s *Store) recreateShadow(objectFormat string) error {
 // If a shadow repository already exists without a synced remote tracking ref and has a mismatched
 // format (for example from a prior failed push), it is recreated cleanly.
 func (s *Store) EnsureShadow() error {
+	return s.withShadowLock(s.ensureShadowLocked)
+}
+
+func (s *Store) ensureShadowLocked() error {
 	headFile := filepath.Join(s.ShadowDir, "HEAD")
 	if _, err := os.Stat(headFile); err == nil {
 		if _, revErr := gitexec.RevParse(s.ShadowDir, "refs/remotes/vault/"+s.VaultBranch); revErr == nil {
@@ -157,7 +192,17 @@ func (s *Store) EnsureShadow() error {
 
 // Sync fetches the remote vault branch into ShadowDir and parses vault.json + tree index.
 func (s *Store) Sync() (*RemoteSnapshot, error) {
-	if err := s.EnsureShadow(); err != nil {
+	var snap *RemoteSnapshot
+	err := s.withShadowLock(func() error {
+		var syncErr error
+		snap, syncErr = s.syncLocked()
+		return syncErr
+	})
+	return snap, err
+}
+
+func (s *Store) syncLocked() (*RemoteSnapshot, error) {
+	if err := s.ensureShadowLocked(); err != nil {
 		return nil, err
 	}
 	tip, exists, err := gitexec.ShadowFetch(s.ShadowDir, s.RemoteURL, s.VaultBranch)
@@ -284,42 +329,28 @@ func (s *Store) FetchObjects(localGitDir string, snap *RemoteSnapshot, ks *crypt
 			break
 		}
 
-		var nextFrontier []string
-		idx := 0
-		if err := gitexec.CatFileBatch(s.ShadowDir, shadowBlobOIDs, func(blob gitexec.RawObject) error {
-			expectedOID := shadowToExpected[blob.OID]
-			if expectedOID == "" && idx < len(missingOIDs) {
-				expectedOID = missingOIDs[idx]
-			}
-			idx++
-
-			rawObj, err := DecryptObject(ks, expectedOID, blob.Content)
-			if err != nil {
-				return err
-			}
-			writtenOID, err := gitexec.HashObjectWrite(localGitDir, rawObj.Type, rawObj.Content)
-			if err != nil {
-				return err
-			}
-			if !strings.EqualFold(writtenOID, expectedOID) {
-				return fmt.Errorf("vault: object hash mismatch after decryption: got %s, want %s", writtenOID, expectedOID)
-			}
-			fetchedCount++
-
-			deps, err := gitexec.ParseObjectDependencies(rawObj.Type, rawObj.Content, hashLenBytes)
-			if err != nil {
-				return err
-			}
-			for _, dep := range deps {
-				dep = strings.ToLower(dep)
-				if _, ok := seen[dep]; !ok {
-					seen[dep] = struct{}{}
-					nextFrontier = append(nextFrontier, dep)
-				}
-			}
-			return nil
-		}); err != nil {
+		layerFetched, layerDeps, err := streamFetchLayer(
+			s.ShadowDir,
+			localGitDir,
+			objectFormat,
+			ks,
+			hashLenBytes,
+			shadowBlobOIDs,
+			shadowToExpected,
+			missingOIDs,
+		)
+		fetchedCount += layerFetched
+		if err != nil {
 			return fetchedCount, err
+		}
+
+		var nextFrontier []string
+		for _, dep := range layerDeps {
+			dep = strings.ToLower(dep)
+			if _, ok := seen[dep]; !ok {
+				seen[dep] = struct{}{}
+				nextFrontier = append(nextFrontier, dep)
+			}
 		}
 
 		frontier = nextFrontier
@@ -328,51 +359,178 @@ func (s *Store) FetchObjects(localGitDir string, snap *RemoteSnapshot, ks *crypt
 	return fetchedCount, nil
 }
 
-// ResetVault overwrites the remote vault branch with a fresh orphan encrypted vault
-// initialized with ks, params, and objectFormat.
-func (s *Store) ResetVault(ks *crypto.KeySet, params crypto.Argon2Params, objectFormat string) error {
-	if err := s.EnsureShadow(); err != nil {
-		return err
+func streamFetchLayer(
+	shadowDir, localGitDir, objectFormat string,
+	ks *crypto.KeySet,
+	hashLenBytes int,
+	shadowBlobOIDs []string,
+	shadowToExpected map[string]string,
+	missingOIDs []string,
+) (int, []string, error) {
+	if len(shadowBlobOIDs) == 0 {
+		return 0, nil, nil
 	}
 
-	header, err := NewHeader(ks, params)
-	if err != nil {
-		return err
+	type job struct {
+		expectedOID string
+		content     []byte
 	}
-	headerBytes, err := header.MarshalJSONBytes()
-	if err != nil {
-		return err
-	}
-
-	state := NewRefState(objectFormat)
-	refsCiphertext, err := EncryptRefs(ks, state)
-	if err != nil {
-		return err
+	type result struct {
+		deps []string
+		err  error
 	}
 
-	files := []gitexec.FastImportFile{
-		{Path: HeaderFile, Data: headerBytes},
-		{Path: RefsFile, Data: refsCiphertext},
+	workers := defaultWorkerCount()
+	if workers > len(shadowBlobOIDs) {
+		workers = len(shadowBlobOIDs)
 	}
 
-	for attempt := 0; attempt < 2; attempt++ {
-		if _, err := gitexec.FastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, "", files, nil, s.commitMeta()); err != nil {
-			return err
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	jobs := make(chan job, workers*2)
+	results := make(chan result, workers*2)
+	prodErrCh := make(chan error, 1)
+
+	go func() {
+		defer close(jobs)
+		idx := 0
+		err := gitexec.CatFileBatch(shadowDir, shadowBlobOIDs, func(blob gitexec.RawObject) error {
+			expectedOID := shadowToExpected[blob.OID]
+			if expectedOID == "" && idx < len(missingOIDs) {
+				expectedOID = missingOIDs[idx]
+			}
+			idx++
+			select {
+			case jobs <- job{expectedOID: expectedOID, content: blob.Content}:
+				return nil
+			case <-ctx.Done():
+				return errPipelineCancelled
+			}
+		})
+		if errors.Is(err, errPipelineCancelled) {
+			err = nil
 		}
-		err = gitexec.ShadowPushForce(s.ShadowDir, s.RemoteURL, s.VaultBranch)
-		if err == nil {
-			return nil
-		}
-		if errors.Is(err, gitexec.ErrHashAlgorithmMismatch) && attempt == 0 {
-			curFmt, _ := gitexec.ObjectFormat(s.ShadowDir)
-			if rErr := s.recreateShadow(alternateObjectFormat(curFmt)); rErr != nil {
-				return rErr
+		prodErrCh <- err
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				rawObj, err := DecryptObject(ks, j.expectedOID, j.content)
+				if err != nil {
+					select {
+					case results <- result{err: err}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				writtenOID, err := gitexec.WriteLooseObject(localGitDir, objectFormat, rawObj.Type, rawObj.Content)
+				if err != nil {
+					select {
+					case results <- result{err: err}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				if !strings.EqualFold(writtenOID, j.expectedOID) {
+					select {
+					case results <- result{err: fmt.Errorf("vault: object hash mismatch after decryption: got %s, want %s", writtenOID, j.expectedOID)}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				deps, err := gitexec.ParseObjectDependencies(rawObj.Type, rawObj.Content, hashLenBytes)
+				select {
+				case results <- result{deps: deps, err: err}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var firstErr error
+	var allDeps []string
+	fetched := 0
+	for res := range results {
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+				cancel()
 			}
 			continue
 		}
-		return err
+		if firstErr != nil {
+			continue
+		}
+		fetched++
+		allDeps = append(allDeps, res.deps...)
 	}
-	return nil
+
+	if prodErr := <-prodErrCh; prodErr != nil && firstErr == nil {
+		return fetched, nil, prodErr
+	}
+	return fetched, allDeps, firstErr
+}
+
+// ResetVault overwrites the remote vault branch with a fresh orphan encrypted vault
+// initialized with ks, params, and objectFormat.
+func (s *Store) ResetVault(ks *crypto.KeySet, params crypto.Argon2Params, objectFormat string) error {
+	return s.withShadowLock(func() error {
+		if err := s.ensureShadowLocked(); err != nil {
+			return err
+		}
+
+		header, err := NewHeader(ks, params)
+		if err != nil {
+			return err
+		}
+		headerBytes, err := header.MarshalJSONBytes()
+		if err != nil {
+			return err
+		}
+
+		state := NewRefState(objectFormat)
+		refsCiphertext, err := EncryptRefs(ks, state)
+		if err != nil {
+			return err
+		}
+
+		files := []gitexec.FastImportFile{
+			{Path: HeaderFile, Data: headerBytes},
+			{Path: RefsFile, Data: refsCiphertext},
+		}
+
+		for attempt := 0; attempt < 2; attempt++ {
+			if _, err := gitexec.FastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, "", files, nil, s.commitMeta()); err != nil {
+				return err
+			}
+			err = gitexec.ShadowPushForce(s.ShadowDir, s.RemoteURL, s.VaultBranch)
+			if err == nil {
+				return nil
+			}
+			if errors.Is(err, gitexec.ErrHashAlgorithmMismatch) && attempt == 0 {
+				curFmt, _ := gitexec.ObjectFormat(s.ShadowDir)
+				if rErr := s.recreateShadow(alternateObjectFormat(curFmt)); rErr != nil {
+					return rErr
+				}
+				continue
+			}
+			return err
+		}
+		return nil
+	})
 }
 
 // PushRefs encrypts missing local objects for specs and pushes updated refs.enc to the remote vault.
@@ -380,7 +538,154 @@ func (s *Store) PushRefs(localGitDir string, ks *crypto.KeySet, localKeyRec *cry
 	return s.PushRefsWithOptions(localGitDir, ks, localKeyRec, specs, PushOptions{})
 }
 
-// PushRefsWithOptions executes PushRefs with force and dry-run controls.
+func cloneRefState(src *RefState) *RefState {
+	if src == nil {
+		return nil
+	}
+	refs := make(map[string]string, len(src.Refs))
+	for k, v := range src.Refs {
+		refs[k] = v
+	}
+	return &RefState{
+		Version:      src.Version,
+		ObjectFormat: src.ObjectFormat,
+		Head:         src.Head,
+		Refs:         refs,
+	}
+}
+
+func streamEncryptObjectsToFastImport(
+	localGitDir string,
+	ks *crypto.KeySet,
+	oids []string,
+	fi *gitexec.FastImportSession,
+	progress ProgressFunc,
+	statusW io.Writer,
+) error {
+	if len(oids) == 0 {
+		return nil
+	}
+
+	type encResult struct {
+		path string
+		data []byte
+		err  error
+	}
+
+	workers := defaultWorkerCount()
+	if workers > len(oids) {
+		workers = len(oids)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	jobs := make(chan gitexec.RawObject, workers*2)
+	results := make(chan encResult, workers*2)
+	prodErrCh := make(chan error, 1)
+
+	go func() {
+		defer close(jobs)
+		err := gitexec.CatFileBatch(localGitDir, oids, func(obj gitexec.RawObject) error {
+			select {
+			case jobs <- obj:
+				return nil
+			case <-ctx.Done():
+				return errPipelineCancelled
+			}
+		})
+		if errors.Is(err, errPipelineCancelled) {
+			err = nil
+		}
+		prodErrCh <- err
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for obj := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				_, objPath, ciphertext, err := EncryptObject(ks, obj)
+				select {
+				case results <- encResult{path: objPath, data: ciphertext, err: err}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var firstErr error
+	done := 0
+	lastStatus := time.Now()
+	for res := range results {
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+				cancel()
+			}
+			continue
+		}
+		if firstErr != nil {
+			continue
+		}
+		if err := fi.WriteFile(res.path, res.data); err != nil {
+			firstErr = err
+			cancel()
+			continue
+		}
+		done++
+		if progress != nil {
+			progress(done, len(oids))
+		}
+		if statusW != nil && time.Since(lastStatus) >= 2*time.Second {
+			_, _ = fmt.Fprintf(statusW, "githidecrypt: encrypting objects %d/%d...\n", done, len(oids))
+			lastStatus = time.Now()
+		}
+	}
+
+	if prodErr := <-prodErrCh; prodErr != nil && firstErr == nil {
+		return prodErr
+	}
+	return firstErr
+}
+
+func shadowPushWithKeepalive(shadowDir, remoteURL, branch string, statusW io.Writer) error {
+	if statusW == nil {
+		return gitexec.ShadowPush(shadowDir, remoteURL, branch)
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		start := time.Now()
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				_, _ = fmt.Fprintf(statusW, "githidecrypt: pushing encrypted vault... (%ds)\n", int(time.Since(start).Seconds()))
+			}
+		}
+	}()
+	err := gitexec.ShadowPush(shadowDir, remoteURL, branch)
+	close(done)
+	wg.Wait()
+	return err
+}
+
+// PushRefsWithOptions executes PushRefs with force, dry-run, snapshot reuse, and progress controls.
 func (s *Store) PushRefsWithOptions(localGitDir string, ks *crypto.KeySet, localKeyRec *crypto.LocalKeyRecord, specs []PushSpec, opts PushOptions) ([]PushResult, error) {
 	localFmt, err := gitexec.ObjectFormat(localGitDir)
 	if err != nil {
@@ -409,171 +714,208 @@ func (s *Store) PushRefsWithOptions(localGitDir string, ks *crypto.KeySet, local
 
 	localSymHead, _ := gitexec.SymbolicRef(localGitDir, "HEAD")
 
-	for attempt := 0; attempt < maxPushRetries; attempt++ {
-		snap, err := s.Sync()
-		if err != nil {
-			return nil, err
-		}
-
-		var state *RefState
-		var header *Header
-		if snap.Empty {
-			if localKeyRec == nil {
-				return nil, errors.New("vault: local key record required to initialize empty remote vault")
-			}
-			header, err = NewHeader(ks, localKeyRec.KDFParams)
-			if err != nil {
-				return nil, err
-			}
-			if localKeyRec.RecoverySlotData != "" {
-				header.RecoverySlot = &RecoverySlot{
-					Version:          VaultVersion,
-					WrappedMasterKey: localKeyRec.RecoverySlotData,
+	var finalResults []PushResult
+	err = s.withShadowLock(func() error {
+		for attempt := 0; attempt < maxPushRetries; attempt++ {
+			var snap *RemoteSnapshot
+			var syncErr error
+			reusedSnap := false
+			if attempt == 0 && opts.InitialSnapshot != nil {
+				snap = opts.InitialSnapshot
+				reusedSnap = true
+			} else {
+				snap, syncErr = s.syncLocked()
+				if syncErr != nil {
+					return syncErr
 				}
 			}
-			state = NewRefState(localFmt)
-		} else {
-			state, err = s.LoadState(snap, ks)
-			if err != nil {
-				return nil, err
-			}
-			if state.ObjectFormat != localFmt {
-				return nil, fmt.Errorf("vault: object format mismatch (local=%s remote=%s)", localFmt, state.ObjectFormat)
-			}
-		}
 
-		prevRemoteOIDs := make([]string, 0, len(state.Refs))
-		for _, oid := range state.Refs {
-			prevRemoteOIDs = append(prevRemoteOIDs, oid)
-		}
-
-		results := make([]PushResult, len(resolved))
-		var includes []string
-		refsChanged := false
-
-		for i, sp := range resolved {
-			oldOID, exists := state.Refs[sp.Dst]
-			if sp.del {
-				if exists {
-					delete(state.Refs, sp.Dst)
-					refsChanged = true
-					if state.Head == sp.Dst {
-						state.Head = ""
+			var state *RefState
+			var header *Header
+			if snap.Empty {
+				if localKeyRec == nil {
+					return errors.New("vault: local key record required to initialize empty remote vault")
+				}
+				var hdrErr error
+				header, hdrErr = NewHeader(ks, localKeyRec.KDFParams)
+				if hdrErr != nil {
+					return hdrErr
+				}
+				if localKeyRec.RecoverySlotData != "" {
+					header.RecoverySlot = &RecoverySlot{
+						Version:          VaultVersion,
+						WrappedMasterKey: localKeyRec.RecoverySlotData,
 					}
 				}
+				state = NewRefState(localFmt)
+			} else {
+				if reusedSnap && opts.InitialState != nil {
+					state = cloneRefState(opts.InitialState)
+				} else {
+					var loadErr error
+					state, loadErr = s.LoadState(snap, ks)
+					if loadErr != nil {
+						return loadErr
+					}
+				}
+				if state.ObjectFormat != localFmt {
+					return fmt.Errorf("vault: object format mismatch (local=%s remote=%s)", localFmt, state.ObjectFormat)
+				}
+			}
+
+			prevRemoteOIDs := make([]string, 0, len(state.Refs))
+			for _, oid := range state.Refs {
+				prevRemoteOIDs = append(prevRemoteOIDs, oid)
+			}
+
+			results := make([]PushResult, len(resolved))
+			var includes []string
+			refsChanged := false
+
+			for i, sp := range resolved {
+				oldOID, exists := state.Refs[sp.Dst]
+				if sp.del {
+					if exists {
+						delete(state.Refs, sp.Dst)
+						refsChanged = true
+						if state.Head == sp.Dst {
+							state.Head = ""
+						}
+					}
+					results[i] = PushResult{Dst: sp.Dst, OK: true}
+					continue
+				}
+
+				if exists && oldOID == sp.srcOID {
+					results[i] = PushResult{Dst: sp.Dst, OK: true}
+					continue
+				}
+
+				if exists && !sp.Force && !opts.Force {
+					if !gitexec.ObjectExists(localGitDir, oldOID) {
+						results[i] = PushResult{Dst: sp.Dst, OK: false, Reason: "fetch first"}
+						continue
+					}
+					isAnc, ancErr := gitexec.MergeBaseIsAncestor(localGitDir, oldOID, sp.srcOID)
+					if ancErr != nil {
+						return ancErr
+					}
+					if !isAnc {
+						results[i] = PushResult{Dst: sp.Dst, OK: false, Reason: "non-fast-forward"}
+						continue
+					}
+				}
+
+				state.Refs[sp.Dst] = sp.srcOID
+				includes = append(includes, sp.srcOID)
+				refsChanged = true
 				results[i] = PushResult{Dst: sp.Dst, OK: true}
-				continue
 			}
 
-			if exists && oldOID == sp.srcOID {
-				results[i] = PushResult{Dst: sp.Dst, OK: true}
-				continue
+			if state.Head == "" || state.Refs[state.Head] == "" {
+				state.Head = pickHeadRef(localSymHead, state.Refs)
 			}
 
-			if exists && !sp.Force && !opts.Force {
-				if !gitexec.ObjectExists(localGitDir, oldOID) {
-					results[i] = PushResult{Dst: sp.Dst, OK: false, Reason: "fetch first"}
-					continue
-				}
-				isAnc, err := gitexec.MergeBaseIsAncestor(localGitDir, oldOID, sp.srcOID)
-				if err != nil {
-					return nil, err
-				}
-				if !isAnc {
-					results[i] = PushResult{Dst: sp.Dst, OK: false, Reason: "non-fast-forward"}
-					continue
-				}
-			}
-
-			state.Refs[sp.Dst] = sp.srcOID
-			includes = append(includes, sp.srcOID)
-			refsChanged = true
-			results[i] = PushResult{Dst: sp.Dst, OK: true}
-		}
-
-		if state.Head == "" || state.Refs[state.Head] == "" {
-			state.Head = pickHeadRef(localSymHead, state.Refs)
-		}
-
-		if opts.DryRun {
-			return results, nil
-		}
-
-		if len(includes) == 0 && !refsChanged && !snap.Empty {
-			return results, nil
-		}
-
-		// Collect reachable objects, excluding previous remote ref OIDs known locally so push is incremental.
-		candidateOIDs, err := gitexec.ListReachableObjects(localGitDir, includes, prevRemoteOIDs)
-		if err != nil {
-			return nil, err
-		}
-
-		var toUpload []string
-		for _, oid := range candidateOIDs {
-			opaqueID := OpaqueObjectID(ks, oid)
-			if snap.Tree != nil {
-				if _, exists := snap.Tree[ObjectPath(opaqueID)]; exists {
-					continue
-				}
-			}
-			toUpload = append(toUpload, oid)
-		}
-
-		if !snap.Empty && !refsChanged && len(toUpload) == 0 {
-			return results, nil
-		}
-
-		files := make([]gitexec.FastImportFile, 0, len(toUpload)+2)
-		if snap.Empty {
-			headerBytes, err := header.MarshalJSONBytes()
-			if err != nil {
-				return nil, err
-			}
-			files = append(files, gitexec.FastImportFile{Path: HeaderFile, Data: headerBytes})
-		}
-
-		if len(toUpload) > 0 {
-			if err := gitexec.CatFileBatch(localGitDir, toUpload, func(obj gitexec.RawObject) error {
-				_, objPath, ciphertext, err := EncryptObject(ks, obj)
-				if err != nil {
-					return err
-				}
-				files = append(files, gitexec.FastImportFile{Path: objPath, Data: ciphertext})
+			if opts.DryRun {
+				finalResults = results
 				return nil
-			}); err != nil {
-				return nil, err
 			}
-		}
 
-		refsCiphertext, err := EncryptRefs(ks, state)
-		if err != nil {
-			return nil, err
-		}
-		files = append(files, gitexec.FastImportFile{Path: RefsFile, Data: refsCiphertext})
-
-		if _, err := gitexec.FastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, snap.TipOID, files, nil, s.commitMeta()); err != nil {
-			return nil, err
-		}
-
-		err = gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch)
-		if err == nil {
-			return results, nil
-		}
-		if errors.Is(err, gitexec.ErrHashAlgorithmMismatch) && attempt < maxPushRetries-1 {
-			curFmt, _ := gitexec.ObjectFormat(s.ShadowDir)
-			if rErr := s.recreateShadow(alternateObjectFormat(curFmt)); rErr != nil {
-				return nil, rErr
+			if len(includes) == 0 && !refsChanged && !snap.Empty {
+				finalResults = results
+				return nil
 			}
-			continue
+
+			// Collect reachable objects, excluding previous remote ref OIDs known locally so push is incremental.
+			candidateOIDs, listErr := gitexec.ListReachableObjects(localGitDir, includes, prevRemoteOIDs)
+			if listErr != nil {
+				return listErr
+			}
+
+			var toUpload []string
+			for _, oid := range candidateOIDs {
+				opaqueID := OpaqueObjectID(ks, oid)
+				if snap.Tree != nil {
+					if _, exists := snap.Tree[ObjectPath(opaqueID)]; exists {
+						continue
+					}
+				}
+				toUpload = append(toUpload, oid)
+			}
+
+			if !snap.Empty && !refsChanged && len(toUpload) == 0 {
+				finalResults = results
+				return nil
+			}
+
+			if err := s.commitAndPushAttempt(localGitDir, ks, snap, header, state, toUpload, opts); err != nil {
+				if errors.Is(err, gitexec.ErrHashAlgorithmMismatch) && attempt < maxPushRetries-1 {
+					curFmt, _ := gitexec.ObjectFormat(s.ShadowDir)
+					if rErr := s.recreateShadow(alternateObjectFormat(curFmt)); rErr != nil {
+						return rErr
+					}
+					continue
+				}
+				if errors.Is(err, gitexec.ErrNonFastForward) && attempt < maxPushRetries-1 {
+					continue
+				}
+				return err
+			}
+			finalResults = results
+			return nil
 		}
-		if errors.Is(err, gitexec.ErrNonFastForward) && attempt < maxPushRetries-1 {
-			continue
-		}
+
+		return errors.New("vault: exceeded concurrent push retries")
+	})
+	if err != nil {
 		return nil, err
 	}
+	return finalResults, nil
+}
 
-	return nil, errors.New("vault: exceeded concurrent push retries")
+func (s *Store) commitAndPushAttempt(
+	localGitDir string,
+	ks *crypto.KeySet,
+	snap *RemoteSnapshot,
+	header *Header,
+	state *RefState,
+	toUpload []string,
+	opts PushOptions,
+) error {
+	fi, err := gitexec.StartFastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, snap.TipOID, s.commitMeta())
+	if err != nil {
+		return err
+	}
+	defer fi.Abort()
+
+	if snap.Empty {
+		headerBytes, err := header.MarshalJSONBytes()
+		if err != nil {
+			return err
+		}
+		if err := fi.WriteFile(HeaderFile, headerBytes); err != nil {
+			return err
+		}
+	}
+
+	if len(toUpload) > 0 {
+		if err := streamEncryptObjectsToFastImport(localGitDir, ks, toUpload, fi, opts.Progress, opts.StatusWriter); err != nil {
+			return err
+		}
+	}
+
+	refsCiphertext, err := EncryptRefs(ks, state)
+	if err != nil {
+		return err
+	}
+	if err := fi.WriteFile(RefsFile, refsCiphertext); err != nil {
+		return err
+	}
+	if _, err := fi.Close(); err != nil {
+		return err
+	}
+
+	return shadowPushWithKeepalive(s.ShadowDir, s.RemoteURL, s.VaultBranch, opts.StatusWriter)
 }
 
 type vaultObjectItem struct {
@@ -828,145 +1170,155 @@ func (s *Store) VerifyAll(snap *RemoteSnapshot, ks *crypto.KeySet) (*VerifyRepor
 
 // Rekey re-encrypts all vault objects, refs.enc, and vault.json under newKS and newParams.
 func (s *Store) Rekey(oldKS, newKS *crypto.KeySet, newParams crypto.Argon2Params, opts RekeyOptions) (*RekeyReport, error) {
-	snap, err := s.Sync()
-	if err != nil {
-		return nil, err
-	}
-	if snap.Empty {
-		return nil, errors.New("vault: remote vault is empty (nothing to rekey)")
-	}
-	state, err := s.LoadState(snap, oldKS)
-	if err != nil {
-		return nil, err
-	}
-
-	hadRecovery := snap.Header.RecoverySlot != nil
-	items := collectVaultObjectItems(snap.Tree)
-
-	parentOID := snap.TipOID
-	if opts.PurgeHistory {
-		parentOID = ""
-	}
-	fi, err := gitexec.StartFastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, parentOID, s.commitMeta())
-	if err != nil {
-		return nil, err
-	}
-	defer fi.Abort()
-
-	if !opts.PurgeHistory {
-		for _, it := range items {
-			if err := fi.Delete(it.path); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	type rekeyedObj struct {
-		newPath string
-		data    []byte
-	}
-	if err := streamProcessObjects(
-		s.ShadowDir,
-		items,
-		opts.Progress,
-		func(it vaultObjectItem, content []byte) (rekeyedObj, error) {
-			rawObj, err := DecryptAndVerifyObjectByOpaqueID(oldKS, it.opaqueID, state.ObjectFormat, content)
-			if err != nil {
-				return rekeyedObj{}, fmt.Errorf("vault: rekey decrypt %s: %w", it.path, err)
-			}
-			_, newPath, newCiphertext, err := EncryptObject(newKS, rawObj)
-			if err != nil {
-				return rekeyedObj{}, err
-			}
-			return rekeyedObj{newPath: newPath, data: newCiphertext}, nil
-		},
-		func(r rekeyedObj) error {
-			return fi.WriteFile(r.newPath, r.data)
-		},
-	); err != nil {
-		return nil, err
-	}
-
-	newHeader, err := NewHeader(newKS, newParams)
-	if err != nil {
-		return nil, err
-	}
-	headerBytes, err := newHeader.MarshalJSONBytes()
-	if err != nil {
-		return nil, err
-	}
-	refsCiphertext, err := EncryptRefs(newKS, state)
-	if err != nil {
-		return nil, err
-	}
-	if err := fi.WriteFile(HeaderFile, headerBytes); err != nil {
-		return nil, err
-	}
-	if err := fi.WriteFile(RefsFile, refsCiphertext); err != nil {
-		return nil, err
-	}
-	if _, err := fi.Close(); err != nil {
-		return nil, err
-	}
-
-	if opts.PurgeHistory {
-		if err := gitexec.ShadowPushForce(s.ShadowDir, s.RemoteURL, s.VaultBranch); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch); err != nil {
-			return nil, err
-		}
-	}
-
-	return &RekeyReport{
-		ObjectCount:     len(items),
-		RefCount:        len(state.Refs),
-		PurgedHistory:   opts.PurgeHistory,
-		HadRecoverySlot: hadRecovery,
-	}, nil
-}
-
-// UpdateHeader syncs the remote vault, verifies ks, applies mutate to vault.json, and pushes.
-func (s *Store) UpdateHeader(ks *crypto.KeySet, mutate func(*Header) error) error {
-	for attempt := 0; attempt < maxPushRetries; attempt++ {
-		snap, err := s.Sync()
+	var report *RekeyReport
+	err := s.withShadowLock(func() error {
+		snap, err := s.syncLocked()
 		if err != nil {
 			return err
 		}
 		if snap.Empty {
-			return errors.New("vault: remote vault is empty")
+			return errors.New("vault: remote vault is empty (nothing to rekey)")
 		}
-		if err := snap.Header.VerifyKey(ks); err != nil {
-			return err
-		}
-		hdr := *snap.Header
-		if snap.Header.RecoverySlot != nil {
-			slotCopy := *snap.Header.RecoverySlot
-			hdr.RecoverySlot = &slotCopy
-		}
-		if err := mutate(&hdr); err != nil {
-			return err
-		}
-		headerBytes, err := hdr.MarshalJSONBytes()
+		state, err := s.LoadState(snap, oldKS)
 		if err != nil {
 			return err
 		}
-		if _, err := gitexec.FastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, snap.TipOID, []gitexec.FastImportFile{
-			{Path: HeaderFile, Data: headerBytes},
-		}, nil, s.commitMeta()); err != nil {
+
+		hadRecovery := snap.Header.RecoverySlot != nil
+		items := collectVaultObjectItems(snap.Tree)
+
+		parentOID := snap.TipOID
+		if opts.PurgeHistory {
+			parentOID = ""
+		}
+		fi, err := gitexec.StartFastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, parentOID, s.commitMeta())
+		if err != nil {
 			return err
 		}
-		err = gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch)
-		if err == nil {
-			return nil
+		defer fi.Abort()
+
+		if !opts.PurgeHistory {
+			for _, it := range items {
+				if err := fi.Delete(it.path); err != nil {
+					return err
+				}
+			}
 		}
-		if errors.Is(err, gitexec.ErrNonFastForward) && attempt < maxPushRetries-1 {
-			continue
+
+		type rekeyedObj struct {
+			newPath string
+			data    []byte
 		}
-		return err
+		if err := streamProcessObjects(
+			s.ShadowDir,
+			items,
+			opts.Progress,
+			func(it vaultObjectItem, content []byte) (rekeyedObj, error) {
+				rawObj, err := DecryptAndVerifyObjectByOpaqueID(oldKS, it.opaqueID, state.ObjectFormat, content)
+				if err != nil {
+					return rekeyedObj{}, fmt.Errorf("vault: rekey decrypt %s: %w", it.path, err)
+				}
+				_, newPath, newCiphertext, err := EncryptObject(newKS, rawObj)
+				if err != nil {
+					return rekeyedObj{}, err
+				}
+				return rekeyedObj{newPath: newPath, data: newCiphertext}, nil
+			},
+			func(r rekeyedObj) error {
+				return fi.WriteFile(r.newPath, r.data)
+			},
+		); err != nil {
+			return err
+		}
+
+		newHeader, err := NewHeader(newKS, newParams)
+		if err != nil {
+			return err
+		}
+		headerBytes, err := newHeader.MarshalJSONBytes()
+		if err != nil {
+			return err
+		}
+		refsCiphertext, err := EncryptRefs(newKS, state)
+		if err != nil {
+			return err
+		}
+		if err := fi.WriteFile(HeaderFile, headerBytes); err != nil {
+			return err
+		}
+		if err := fi.WriteFile(RefsFile, refsCiphertext); err != nil {
+			return err
+		}
+		if _, err := fi.Close(); err != nil {
+			return err
+		}
+
+		if opts.PurgeHistory {
+			if err := gitexec.ShadowPushForce(s.ShadowDir, s.RemoteURL, s.VaultBranch); err != nil {
+				return err
+			}
+		} else {
+			if err := gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch); err != nil {
+				return err
+			}
+		}
+
+		report = &RekeyReport{
+			ObjectCount:     len(items),
+			RefCount:        len(state.Refs),
+			PurgedHistory:   opts.PurgeHistory,
+			HadRecoverySlot: hadRecovery,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return errors.New("vault: exceeded concurrent header update retries")
+	return report, nil
+}
+
+// UpdateHeader syncs the remote vault, verifies ks, applies mutate to vault.json, and pushes.
+func (s *Store) UpdateHeader(ks *crypto.KeySet, mutate func(*Header) error) error {
+	return s.withShadowLock(func() error {
+		for attempt := 0; attempt < maxPushRetries; attempt++ {
+			snap, err := s.syncLocked()
+			if err != nil {
+				return err
+			}
+			if snap.Empty {
+				return errors.New("vault: remote vault is empty")
+			}
+			if err := snap.Header.VerifyKey(ks); err != nil {
+				return err
+			}
+			hdr := *snap.Header
+			if snap.Header.RecoverySlot != nil {
+				slotCopy := *snap.Header.RecoverySlot
+				hdr.RecoverySlot = &slotCopy
+			}
+			if err := mutate(&hdr); err != nil {
+				return err
+			}
+			headerBytes, err := hdr.MarshalJSONBytes()
+			if err != nil {
+				return err
+			}
+			if _, err := gitexec.FastImportCommitWithMeta(s.ShadowDir, s.VaultBranch, snap.TipOID, []gitexec.FastImportFile{
+				{Path: HeaderFile, Data: headerBytes},
+			}, nil, s.commitMeta()); err != nil {
+				return err
+			}
+			err = gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch)
+			if err == nil {
+				return nil
+			}
+			if errors.Is(err, gitexec.ErrNonFastForward) && attempt < maxPushRetries-1 {
+				continue
+			}
+			return err
+		}
+		return errors.New("vault: exceeded concurrent header update retries")
+	})
 }
 
 func pickHeadRef(localSymHead string, refs map[string]string) string {
