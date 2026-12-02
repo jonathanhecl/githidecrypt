@@ -1,165 +1,320 @@
-# githidecrypt
+<p align="center">
+  <img src="assets/logo.svg" alt="githidecrypt — client-side encrypted Git vaults" width="740" />
+</p>
 
-**Client-side encrypted Git repositories where the remote sees nothing.**
+<p align="center">
+  <img src="https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.25+" />
+  <img src="https://img.shields.io/badge/CGO-DISABLED-10B981?style=for-the-badge" alt="CGO Disabled" />
+  <img src="https://img.shields.io/badge/Cipher-XChaCha20--Poly1305-06B6D4?style=for-the-badge" alt="XChaCha20-Poly1305" />
+  <img src="https://img.shields.io/badge/KDF-Argon2id-6366F1?style=for-the-badge" alt="Argon2id" />
+  <img src="https://img.shields.io/badge/Git-SHA--1%20%26%20SHA--256-F59E0B?style=for-the-badge&logo=git&logoColor=white" alt="Git SHA-1 and SHA-256" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-34D399?style=for-the-badge" alt="MIT License" /></a>
+</p>
 
-`githidecrypt` encrypts every Git object (`blob`, `tree`, `commit`, `tag`), branch name, tag name, commit message, author, and timestamp on your machine before pushing to any standard Git host (GitHub, GitLab, Gitea, SSH bare repos). Locally, developers and AI agents use standard `git add`, `git commit`, `git push`, and `git pull` with zero special commands.
+<p align="center">
+  <strong>Client-side encrypted Git repositories where the remote sees nothing.</strong><br/>
+  Zero plaintext files, zero directory trees, zero commit messages, and zero branch names ever leave your machine.
+</p>
+
+<p align="center">
+  <a href="#at-a-glance--local-vs-remote">Local vs. Remote</a> •
+  <a href="#quick-start--installation">Quick Start</a> •
+  <a href="#transparent-git-usage-no-fuse-required">No-FUSE Flow</a> •
+  <a href="#architecture-model-1-encrypted-object-vault">Architecture</a> •
+  <a href="#cryptographic-design">Cryptography</a> •
+  <a href="#operations-rekey-verify--recovery">Operations</a> •
+  <a href="#benchmarks--performance">Benchmarks</a> •
+  <a href="#cli-reference">CLI</a>
+</p>
 
 ---
 
-## Quick Start
+## At a Glance — Local vs. Remote
 
-1. **Install both binaries** into your `$PATH` (pure Go, `CGO_ENABLED=0`):
+`githidecrypt` wraps your Git objects inside an **opaque single-branch vault** via a native `git-remote-githidecrypt` helper. You and your AI coding agents work with ordinary Git locally, while GitHub/GitLab/Gitea or your bare SSH server sees only encrypted blobs and neutral metadata.
 
-   ```bash
-   CGO_ENABLED=0 go install ./cmd/githidecrypt ./cmd/git-remote-githidecrypt
-   # Or build locally:
-   make build && sudo cp bin/githidecrypt bin/git-remote-githidecrypt /usr/local/bin/
-   ```
+| Repository Artifact | On Your Local Machine | On the Remote Host |
+|---|---|---|
+| **Filenames & Folders** | Normal tree (`secrets/prod.env`, `src/main.go`) | Encrypted inside `tree` objects under `objects/<2hex>/<62hex>.enc` |
+| **File Contents** | Normal plaintext working files | Individually AEAD-encrypted (`XChaCha20-Poly1305`, fresh 24B nonce) |
+| **Commit Messages** | Full history (`"Add billing credentials"`) | Synthetic commit message `"sync"` only |
+| **Author & Timestamps** | Your real Git identity and commit dates | `githidecrypt <noreply@githidecrypt.local>` at Unix epoch `0 +0000` |
+| **Branches & Tags** | `main`, `feat/billing`, `v1.0`, etc. | Single neutral branch (`main`) + encrypted `refs.enc` manifest |
+| **Object Hashes** | Exact Git `sha1` or `sha256` OIDs preserved | Keyed `HMAC-SHA256` opaque IDs (`objects/19/a8...4f.enc`) |
+| **Push / Pull Granularity** | Standard `git push` / `git pull` | Incremental 1-object-to-1-encrypted-file transfers (no giant packfile) |
 
-2. **Initialize an encrypted repository**:
+<table>
+<tr>
+<th width="50%">Local Repository (Plaintext Git)</th>
+<th width="50%">Remote Host (Completely Opaque Vault)</th>
+</tr>
+<tr>
+<td>
 
-   ```bash
-   mkdir my-secret-repo && cd my-secret-repo
-   githidecrypt init git@github.com:your-user/your-opaque-repo.git
-   ```
+```text
+my-secret-repo/
+├── .git/
+│   └── githidecrypt/remotes/origin.key  (0600)
+├── docs/
+│   └── acquisition-plan.md
+├── secrets/
+│   └── prod.env
+└── src/
+    └── main.go
 
-3. **Work normally with Git** (human or AI agent):
+Branches: main, feat/billing, v1.0
+```
 
-   ```bash
-   echo "API_KEY=super-secret" > .env.local
-   git add .env.local
-   git commit -m "Add local config"
-   git push -u origin main
-   ```
+</td>
+<td>
 
-4. **Clone on another machine**:
+```text
+opaque-remote.git/  (branch: main ONLY)
+├── vault.json      (Argon2id params + key_check)
+├── refs.enc        (encrypted branches, tags, HEAD)
+└── objects/
+    ├── 19/
+    │   └── a8f3...4f.enc   (1 Git object = 1 file)
+    ├── 4c/
+    │   └── e291...91.enc
+    └── d7/
+        └── 04ab...12.enc
+```
 
-   ```bash
-   githidecrypt clone git@github.com:your-user/your-opaque-repo.git
-   # Or directly via Git:
-   git clone githidecrypt::git@github.com:your-user/your-opaque-repo.git
-   ```
+</td>
+</tr>
+</table>
+
+---
+
+## Key Features
+
+| Capability | Details |
+|---|---|
+| **Zero-Leakage Model 1 Vault** | Encrypts every `blob`, `tree`, `commit`, and `tag` individually plus `refs.enc`, hiding folder structure, commit graphs, authors, and branch names. |
+| **100% Transparent Native Git** | Powered by `git-remote-githidecrypt`. Use `git add`, `git commit`, `git push`, `git pull`, `git clone`, and tags with **no FUSE mount required**. |
+| **Built for AI Agents & Automation** | Local `0600` key caching in `.git/githidecrypt/` lets coding agents run normal Git commands without passphrase prompts or wrapper scripts. |
+| **Pure Go Static Binaries** | Built with `CGO_ENABLED=0`. Cross-compiles cleanly to static Linux (`amd64` / `arm64`) and macOS binaries with zero C library dependencies. |
+| **Online Key Rotation (`rekey`)** | Rotate between passphrases and binary key files with progress reporting, including `--purge-history` for compromised-key incident response. |
+| **Deep Audit (`verify --full`)** | Parallel worker-pool audit that decrypts every object, recomputes its SHA-1/SHA-256 Git OID, and walks the entire dependency graph from every ref. |
+| **Emergency Recovery Keys** | Exportable `GHC1-...` recovery keys wrapped into `vault.json` via XChaCha20-Poly1305 AEAD (`recovery-key create` / `revoke`). |
+| **Optional Linux FUSE Workspace** | Keep local files encrypted at rest on disk with `mount` / `umount` (4 KiB chunked AEAD + per-directory `DirIV`), tested for Nobara/CachyOS (`fuse3`). |
+
+---
+
+## Quick Start & Installation
+
+### 1. Install Both Binaries
+
+Both `githidecrypt` and `git-remote-githidecrypt` must be in your `$PATH` (`git` automatically invokes `git-remote-githidecrypt` when encountering `githidecrypt::` URLs).
+
+```bash
+# Option A: Install directly via Go (pure Go, zero CGO)
+CGO_ENABLED=0 go install ./cmd/githidecrypt ./cmd/git-remote-githidecrypt
+
+# Option B: Build from source with Make
+make build
+sudo cp bin/githidecrypt bin/git-remote-githidecrypt /usr/local/bin/
+
+# Option C: Cross-compile static Linux binaries (amd64 & arm64)
+make build-linux
+```
+
+### 2. Initialize, Commit, Push, and Clone
+
+```bash
+# 1. Create and initialize a local encrypted repository
+mkdir my-secret-repo && cd my-secret-repo
+githidecrypt init git@github.com:your-user/your-opaque-repo.git
+
+# 2. Work with standard Git commands
+echo "API_KEY=super-secret" > .env.local
+git add .env.local
+git commit -m "Add local config"
+git push -u origin main
+
+# 3. Clone on another machine (using githidecrypt or native git clone)
+githidecrypt clone git@github.com:your-user/your-opaque-repo.git
+# or:
+git clone githidecrypt::git@github.com:your-user/your-opaque-repo.git
+```
 
 ---
 
 ## Transparent Git Usage (No FUSE Required)
 
-**You do not need FUSE to get full client-side encryption.** In the standard workflow, `git-remote-githidecrypt` intercepts `git push`, `git pull`, and `git fetch` transparently:
+> [!TIP]
+> **You do not need FUSE for full client-side encryption.** In the standard workflow, `git-remote-githidecrypt` encrypts all repository data and metadata automatically during `git push` and decrypts on `git pull` / `git fetch`.
 
 ```bash
 # 1. Initialize encryption and configure the remote
 githidecrypt init git@github.com:your-user/your-opaque-repo.git
 # (Or inside an existing repo that already has an 'origin' remote: githidecrypt init)
 
-# 2. Work with standard Git commands — no FUSE mount required
+# 2. Use standard Git commands — no FUSE mount required
 git add .
 git commit -m "secret message"
 git push -u origin main
 ```
 
-- **What happens automatically**: Git commits locally as usual, and when you push, `git-remote-githidecrypt` encrypts every `blob`, `tree`, `commit`, `tag`, and branch name individually before uploading to the single neutral remote branch.
-- **When to use FUSE (`mount`/`umount`)**: Only if you *also* want local files encrypted at rest on disk on Linux. For normal transparent Git workflows (humans, CI, and AI agents on Linux or macOS), FUSE is completely optional.
+What happens automatically under the hood:
+- Local `git add` and `git commit` run natively with zero overhead.
+- On `git push`, Git spawns `git-remote-githidecrypt`, which reads your local objects via `git cat-file --batch`, encrypts every missing object individually, encrypts `refs.enc`, commits them into a single neutral `sync` commit in a bare shadow cache, and pushes to the remote's `main` branch.
+- When you only need local disk encryption on Linux in addition to remote encryption, add the optional [FUSE workspace](#optional-linux-fuse-workspace-mount--umount).
+
+```mermaid
+sequenceDiagram
+    actor User as Developer or AI Agent
+    participant Git as Local Git
+    participant Helper as git-remote-githidecrypt
+    participant Shadow as Local Shadow Repo
+    participant Remote as Remote Git Host
+
+    User->>Git: git add . && git commit -m "secret"
+    User->>Git: git push -u origin main
+    Git->>Helper: push refs/heads/main:refs/heads/main
+    Helper->>Shadow: Sync remote vault branch
+    Helper->>Git: Stream missing objects (cat-file --batch)
+    Helper->>Helper: Encrypt objects & refs.enc (XChaCha20-Poly1305)
+    Helper->>Shadow: Write neutral "sync" commit (fast-import)
+    Helper->>Remote: git push neutral branch (main)
+    Remote-->>Helper: ok
+    Helper-->>Git: ok refs/heads/main
+    Git-->>User: Everything pushed (remote sees nothing)
+```
 
 ---
 
 ## Architecture (Model 1: Encrypted Object Vault)
 
-Instead of exposing plaintext trees or commit graphs, `githidecrypt` stores an **opaque vault** inside a single neutral remote branch (`main` by default). Every local Git object becomes an individually encrypted file on the remote:
+Instead of exposing plaintext directory trees or commit history graphs, `githidecrypt` encapsulates the entire repository inside a **Model 1 Encrypted Object Vault** stored on a single neutral remote branch (`main` by default).
 
-```text
-+-----------------------------------+        +-----------------------------------------+
-| Local Machine (Plaintext Git)     |        | Remote Host (Completely Opaque)         |
-|                                   |        |                                         |
-|  git add / commit / push / pull   |        |  Branch: main (single neutral branch)   |
-|                |                  |        |  Commit: "sync" (author: githidecrypt)  |
-|                v                  |        |                                         |
-|    git-remote-githidecrypt        | -----> |  vault.json   (Argon2id params+check)   |
-|   (Argon2id + HKDF + XChaCha20)   |        |  refs.enc     (branches, tags, HEAD)    |
-|                |                  |        |  objects/                               |
-|   .git/githidecrypt/shadow/*.git  |        |    ├─ a4/9f81...c2.enc  (1 obj = 1 file)|
-|   .git/githidecrypt/remotes/*.key |        |    └─ e1/30bd...7a.enc                 |
-+-----------------------------------+        +-----------------------------------------+
+```mermaid
+flowchart LR
+    subgraph Local["Local Workstation (Plaintext Git)"]
+        WT["Working Tree and .git Objects"]
+        KeyCache[".git/githidecrypt/remotes/*.key (0600)"]
+        Shadow[".git/githidecrypt/shadow/*.git"]
+        Helper["git-remote-githidecrypt (Pure Go)"]
+        WT -->|"git push / fetch"| Helper
+        KeyCache -->|"HKDF Subkeys"| Helper
+        Helper <-->|"fast-import / cat-file"| Shadow
+    end
+
+    subgraph Remote["Remote Host (Opaque Single Branch)"]
+        VaultJSON["vault.json (Argon2id + key_check)"]
+        RefsEnc["refs.enc (branches, tags, HEAD)"]
+        ObjDir["objects/xx/yyyy...enc (1 object = 1 file)"]
+    end
+
+    Shadow -->|"Neutral 'sync' commits only"| VaultJSON
+    Shadow -->|"Encrypted manifest"| RefsEnc
+    Shadow -->|"Incremental object files"| ObjDir
 ```
 
-- **Zero metadata leakage**: Remote hosts see only `vault.json`, `refs.enc`, `objects/<2hex>/<62hex>.enc`, and generic `sync` commits with zeroed timestamps (`0 +0000`).
-- **Incremental transfers**: Only objects whose opaque ID is absent from the remote vault are encrypted and uploaded on `git push`; `git pull`/`fetch` only downloads missing objects.
-- **Exact Git fidelity**: Local commit hashes (both `sha1` and `sha256` repositories), merges, branches, lightweight tags, and annotated tags roundtrip bit-for-bit across machines.
+### Remote Vault Layout
+
+| File / Path | Format | Contents |
+|---|---|---|
+| `vault.json` | Plaintext JSON | Version, cipher (`xchacha20-poly1305`), Argon2id `salt` & cost params, encrypted `key_check`, and optional `recovery_slot`. |
+| `refs.enc` | GHC1 AEAD Envelope | Encrypted JSON storing `object_format` (`sha1`/`sha256`), `head`, and every branch/tag OID map. |
+| `objects/<2hex>/<62hex>.enc` | GHC1 AEAD Envelope | One file per Git object (`blob`, `tree`, `commit`, `tag`), addressed by `HMAC-SHA256(ObjectIDKey, oid)`. |
+
+> [!IMPORTANT]
+> Because every object is stored individually under `objects/<2hex>/<62hex>.enc` rather than a single monolithic packfile, pushes and pulls are **incremental** while revealing zero filenames, commit messages, or branch topology.
 
 ---
 
-## Cryptography
+## Cryptographic Design
 
-| Purpose | Algorithm / Construction | Details |
+Every secret subkey is derived from a single 32-byte master key with strict HKDF domain separation, and every ciphertext is bound with Associated Authenticated Data (AAD) to defeat tampering or object-swapping attacks.
+
+```mermaid
+flowchart TD
+    Secret["Passphrase or Binary Key File"] -->|"Argon2id (salt 32B, t=3, m=64MiB, p=4)"| MK["32-byte Master Key"]
+    RK["Optional Recovery Key (GHC1-...)"] -->|"Wrap / Unwrap (AAD = salt)"| MK
+    MK -->|"HKDF-SHA256"| K1["KeyCheckKey (vault verification)"]
+    MK -->|"HKDF-SHA256"| K2["ObjectEncKey (objects/ AEAD)"]
+    MK -->|"HKDF-SHA256"| K3["ObjectIDKey (HMAC-SHA256 paths)"]
+    MK -->|"HKDF-SHA256"| K4["RefsEncKey (refs.enc AEAD)"]
+    MK -->|"HKDF-SHA256"| K5["FUSE Keys (File, Name, NameNonce)"]
+```
+
+| Purpose | Primitive / Construction | Technical Parameters |
 |---|---|---|
-| Key Derivation | **Argon2id** | 32-byte CSPRNG salt, `time=3`, `memory=64 MiB`, `threads=4`, `keyLen=32` |
-| Subkey Expansion | **HKDF-SHA256** | Domain-separated 32-byte keys (`keycheck`, `object-enc`, `object-id`, `refs-enc`, FUSE keys) |
-| Object & Refs AEAD | **XChaCha20-Poly1305** | Fresh 24-byte CSPRNG nonce per encryption, `"GHC\x01"` framed envelope |
-| Opaque Object Names | **HMAC-SHA256** | `HMAC(ObjectIDKey, lowercase(oid))` mapped to `objects/<2hex>/<62hex>.enc` |
-| Anti-Swap Binding | **AEAD Associated Data** | Object AAD = `githidecrypt:v1:obj:<opaqueID>`; refs AAD = `githidecrypt:v1:refs` |
-| FUSE Workspace (Optional) | **4 KiB Chunked XChaCha20-Poly1305 + DirIV** | Per-file 16-byte random `fileID` bound into block AAD; deterministic synthetic-IV filenames |
+| **Master Key Derivation** | **Argon2id** | 32-byte CSPRNG salt, `time=3`, `memory=64 MiB`, `threads=4`, `keyLen=32` |
+| **Subkey Expansion** | **HKDF-SHA256** | Domain-separated 32-byte keys (`keycheck`, `object-enc`, `object-id`, `refs-enc`, FUSE keys) |
+| **Authenticated Encryption** | **XChaCha20-Poly1305** | Fresh 24-byte CSPRNG nonce per encryption, `"GHC\x01"` framed envelope (+44 bytes overhead) |
+| **Opaque Object Naming** | **HMAC-SHA256** | `HMAC(ObjectIDKey, lowercase(oid))` mapped to `objects/<2hex>/<62hex>.enc` |
+| **Anti-Swap Binding** | **AEAD Associated Data** | Object AAD = `githidecrypt:v1:obj:<opaqueID>`; refs AAD = `githidecrypt:v1:refs` |
+| **Recovery Key Slot** | **XChaCha20-Poly1305** | 32-byte CSPRNG key (`GHC1-...` Base32) wrapping Master Key with `salt` AAD |
+| **FUSE Layer (Optional)** | **4 KiB Chunked AEAD + DirIV** | Per-file 16-byte random `fileID` bound to block index AAD; synthetic-IV filenames + longname sidecars |
 
 ---
 
 ## Initialization Modes
 
-`githidecrypt init` supports three secret input methods:
+`githidecrypt init` supports three ways to supply the root secret:
 
-### 1. Interactive passphrase (minimum 12 characters, confirmed via `/dev/tty`)
+| Mode | Flag | Best For | Behavior |
+|---|---|---|---|
+| **Interactive Passphrase** | *(default)* | Everyday developers | Prompts twice via `/dev/tty` (min 12 chars); never touches stdin used by Git. |
+| **Passphrase File** | `--password-file <path>` | Scripts & reproducible setups | Reads passphrase from file (strips one trailing `\n` or `\r\n`). |
+| **Binary Key File** | `--key-file <path>` | Maximum entropy & CI/CD | Reads 32+ raw CSPRNG bytes generated via `githidecrypt keygen` (`0600`). |
 
 ```bash
+# 1. Interactive passphrase (minimum 12 characters, confirmed via /dev/tty)
 githidecrypt init git@github.com:user/vault.git
-```
 
-### 2. Passphrase from file (`--password-file`)
-
-```bash
+# 2. Passphrase from file
 githidecrypt init --password-file ~/.secrets/repo.pass git@github.com:user/vault.git
-```
 
-### 3. Random 32-byte binary key file (`--key-file`)
-
-```bash
+# 3. Random 32-byte binary key file
 githidecrypt keygen --out ~/.secrets/repo.key
 githidecrypt init --key-file ~/.secrets/repo.key git@github.com:user/vault.git
 ```
 
-> **Note:** `--password-file` and `--key-file` are mutually exclusive. During `git-remote-githidecrypt` operations, interactive prompts read from `/dev/tty` directly so Git's stdin protocol stream is never disturbed.
+> [!NOTE]
+> `--password-file` and `--key-file` are mutually exclusive. Interactive prompts open `/dev/tty` directly so Git's remote-helper stdin protocol stream is never disturbed.
 
 ---
 
 ## Complete End-to-End Walkthrough
 
-### Machine A: Create and push an encrypted repository
+### Step 1 — Machine A: Create & Push an Encrypted Repository
 
 ```bash
-# 1. Prepare a bare remote (or an empty GitHub/GitLab repository)
+# Prepare a bare remote (or an empty GitHub/GitLab repository)
 git init --bare /tmp/opaque-remote.git
 
-# 2. Initialize local project with githidecrypt
+# Initialize local project with a generated binary key
 mkdir project-alpha && cd project-alpha
 githidecrypt keygen --out /tmp/alpha.key
 githidecrypt init --key-file /tmp/alpha.key /tmp/opaque-remote.git
 
-# 3. Normal Git workflow (no special commands needed)
+# Work with normal Git commands
 mkdir -p secrets
 echo "DB_PASS=correct-horse-battery-staple" > secrets/prod.env
 git add secrets/prod.env
 git commit -m "Add production database credentials"
+
 git checkout -b feat/billing
 echo "stripe_live_key" > secrets/billing.key
 git add secrets/billing.key
 git commit -m "Add billing key"
+
 git push -u origin main feat/billing
 ```
 
-### Inspecting the opaque remote
+<details>
+<summary><strong>Inspect what the remote repository actually sees (click to expand)</strong></summary>
 
 ```bash
 git -C /tmp/opaque-remote.git show-ref
-# <oid> refs/heads/main   (only one neutral branch)
+# <oid> refs/heads/main   (only ONE neutral branch — feat/billing is hidden!)
 
-git -C /tmp/opaque-remote.git log --format="%an <%ae> %s" main
-# githidecrypt <noreply@githidecrypt.local> sync
+git -C /tmp/opaque-remote.git log --format="%an <%ae> | %at | %s" main
+# githidecrypt <noreply@githidecrypt.local> | 0 | sync
 
 git -C /tmp/opaque-remote.git ls-tree -r --name-only main
 # objects/19/a8...4f.enc
@@ -169,10 +324,12 @@ git -C /tmp/opaque-remote.git ls-tree -r --name-only main
 # vault.json
 ```
 
-### Machine B: Clone, update, and pull back
+</details>
+
+### Step 2 — Machine B: Clone, Push Back, and Verify
 
 ```bash
-# Clone using the same key file (or passphrase)
+# Clone using the same key file (or passphrase / recovery key)
 githidecrypt clone --key-file /tmp/alpha.key /tmp/opaque-remote.git /tmp/project-alpha-b
 
 cd /tmp/project-alpha-b
@@ -189,45 +346,47 @@ Back on Machine A:
 
 ```bash
 git pull origin main
-githidecrypt verify --full     # Decrypts & hash-checks every object + ref graph
+githidecrypt verify --full     # Parallel decrypt + OID hash + graph audit
 ```
 
 ---
 
-## Key Rotation (`rekey`)
+## Operations: Rekey, Verify, Recovery & AI Agents
 
-Rotate your vault's passphrase or binary key file at any time. `githidecrypt rekey` decrypts every object in the vault, generates a fresh Argon2id salt and master key, re-encrypts all objects and `refs.enc` with new opaque IDs and nonces, and updates the local cached key:
+### Key Rotation (`rekey`)
+
+Rotate passphrases or binary key files at any time. `githidecrypt rekey` decrypts and OID-verifies every object in parallel, generates a fresh Argon2id salt and master key, streams re-encrypted objects with brand-new opaque paths and nonces directly into `git fast-import`, and updates your local cached key.
+
+| Rotation Mode | Command | Remote Git History | Use Case |
+|---|---|---|---|
+| **Standard (Fast-Forward)** | `githidecrypt rekey` | Keeps prior encrypted commits | Routine key hygiene or switching passphrase ↔ keyfile |
+| **Compromise Response** | `githidecrypt rekey --purge-history` | Force-pushes a single orphan commit | Leaked passphrase/keyfile; follow with `git gc --prune=now` on bare remotes |
 
 ```bash
-# Rotate to a new passphrase interactively
+# Interactive passphrase rotation
 githidecrypt rekey
 
 # Rotate from passphrase to a new 32-byte key file
 githidecrypt keygen --out ~/.secrets/new.key
 githidecrypt rekey --new-key-file ~/.secrets/new.key
 
-# Incident response: force-push a single orphan vault commit (drops old encrypted history)
+# Incident response: purge old encrypted vault history
 githidecrypt rekey --new-key-file ~/.secrets/fresh.key --purge-history
-```
 
-After rotating keys, any other authorized machine refreshes its local cache with:
-
-```bash
+# On other authorized machines, refresh the local key cache:
 githidecrypt unlock --key-file ~/.secrets/new.key
 ```
 
----
+### Vault Integrity Verification (`verify`)
 
-## Vault Verification (`verify`)
+| Mode | Command | What It Checks |
+|---|---|---|
+| **Quick Check** | `githidecrypt verify` | Validates `vault.json`, decrypts `refs.enc`, and verifies every branch/tag tip object exists on the remote. |
+| **Full Audit** | `githidecrypt verify --full` | Runs a parallel worker pool to AEAD-decrypt every object under `objects/`, recompute its SHA-1/SHA-256 Git OID, and walk the entire dependency graph from every ref. |
 
-- **Quick verification** (`githidecrypt verify`): Verifies `vault.json`, decrypts `refs.enc`, and confirms each branch/tag tip object exists on the remote.
-- **Full integrity audit** (`githidecrypt verify --full`): Decrypts and AEAD-authenticates every object under `objects/`, recomputes each object's SHA-1/SHA-256 Git OID, and walks the entire dependency graph from every ref.
+### Emergency Recovery Keys (`recovery-key`)
 
----
-
-## Recovery Keys (`recovery-key`)
-
-Create an exportable emergency recovery key (`GHC1-...`) wrapped into `vault.json`:
+Generate an exportable recovery key (`GHC1-...`) wrapped into `vault.json` so you can still unlock, clone, or rotate keys if a passphrase is forgotten:
 
 ```bash
 # Create and save a recovery key (or omit --out to print to stdout)
@@ -242,43 +401,33 @@ githidecrypt rekey --recovery-key-file ~/.secrets/vault-recovery.key --new-passw
 githidecrypt recovery-key revoke
 ```
 
-> **Note:** Running `githidecrypt rekey` automatically invalidates any previous recovery key. Re-run `githidecrypt recovery-key create` after rotation if needed.
+> [!WARNING]
+> Running `githidecrypt rekey` automatically invalidates any previous recovery key. Re-run `githidecrypt recovery-key create` after rotation if you want a new recovery backup.
 
----
+### AI Agent Transparency & Key Locking (`lock` / `unlock`)
 
-## Transparency for AI Agents & Key Locking
-
-Once `githidecrypt init`, `githidecrypt clone`, or `githidecrypt unlock` succeeds, the derived master key is stored locally with `0600` permissions in:
-
-```text
-.git/githidecrypt/remotes/<remote>.key
-```
-
-Because the key is cached inside `.git/`, AI coding agents and standard Git tooling can run `git status`, `git add`, `git commit`, `git push`, and `git pull` with **zero passphrase prompts or wrapper scripts**.
-
-To remove the cached key from disk when finished (e.g., on a shared workstation):
+Once `init`, `clone`, or `unlock` succeeds, the derived master key is cached locally with `0600` permissions in `.git/githidecrypt/remotes/<remote>.key`. AI coding agents and standard Git tooling can run `git status`, `git add`, `git commit`, `git push`, and `git pull` with zero prompts.
 
 ```bash
-githidecrypt lock              # Securely overwrites and deletes the cached local key
+githidecrypt lock              # Zero-overwrites and deletes the cached local key
 githidecrypt status            # Shows remote URL, object format, and KeyStatus: locked
-githidecrypt unlock            # Re-derives and caches the key after verifying vault.json
+githidecrypt unlock            # Re-verifies secret against vault.json and caches key
 ```
 
 ---
 
-## Optional FUSE Workspace (`mount` / `umount`)
+## Optional Linux FUSE Workspace (`mount` / `umount`)
 
-If you also want **local files at rest** encrypted on disk while you work on Linux (tested target: Nobara / CachyOS with `fuse3`), `githidecrypt` provides an optional pure-Go FUSE layer:
+Need **local files at rest** encrypted on your workstation disk too? On Linux (tested target: Nobara / CachyOS with `fuse3`), `githidecrypt` includes an optional pure-Go FUSE workspace layer:
 
-- Files inside `<cipher-dir>` have encrypted names (`DirIV` + synthetic-nonce AEAD) and 4 KiB chunk-encrypted contents.
-- While mounted at `<mountpoint>`, tools, editors, and `git` see normal plaintext files.
-- When you run `git push` inside `<mountpoint>`, `git-remote-githidecrypt` still encrypts every Git object before sending it to the remote vault.
+- Files inside `<cipher-dir>` use deterministic synthetic-IV encrypted names (`DirIV` + sidecars for long names) and 4 KiB chunked XChaCha20-Poly1305 contents with per-file `fileID` AAD binding.
+- While mounted at `<mountpoint>`, your editor, terminal, and `git` see normal plaintext files; pushing still encrypts every Git object for the remote.
 
 ```bash
 # Initialize and mount an encrypted local workspace (Linux)
 githidecrypt mount --init --password-file ~/.secrets/ws.pass ~/vault-cipher ~/workspace
 
-# Work inside ~/workspace normally (plaintext view, encrypted on disk)
+# Work inside ~/workspace normally (encrypted on local disk AND encrypted on remote)
 cd ~/workspace
 githidecrypt init --key-file ~/.secrets/repo.key git@github.com:user/opaque-repo.git
 echo "local-secret" > secret.txt
@@ -290,27 +439,63 @@ cd ~
 githidecrypt umount ~/workspace
 ```
 
-> **Note:** On non-Linux hosts (such as macOS), `githidecrypt mount` reports that FUSE mounting requires Linux `/dev/fuse`. All `git-remote-githidecrypt` functionality (`init`, `clone`, `git add/commit/push/pull`, `verify`, `lock`, `unlock`) works natively on both Linux and macOS without FUSE.
+> [!NOTE]
+> On non-Linux hosts (such as macOS), `githidecrypt mount` reports that FUSE mounting requires Linux `/dev/fuse`. All `git-remote-githidecrypt` features (`init`, `clone`, `git add/commit/push/pull`, `rekey`, `verify`, `recovery-key`, `lock`, `unlock`) work natively on both Linux and macOS without FUSE.
+
+---
+
+## Benchmarks & Performance
+
+Measured with `make bench` (`go test -run=^$ -bench=. -benchmem ./internal/crypto/...`) on `darwin/arm64` (Apple M5):
+
+| Operation | Payload Size | Throughput | Allocations |
+|---|---:|---:|---:|
+| **Seal** (`XChaCha20-Poly1305`) | `1 KB` | `411.47 MB/s` | `3 allocs/op` |
+| **Seal** (`XChaCha20-Poly1305`) | `100 KB` | `684.30 MB/s` | `3 allocs/op` |
+| **Seal** (`XChaCha20-Poly1305`) | `1 MB` | `685.96 MB/s` | `3 allocs/op` |
+| **Seal** (`XChaCha20-Poly1305`) | `10 MB` | `690.35 MB/s` | `3 allocs/op` |
+| **Open** (`XChaCha20-Poly1305`) | `1 KB` | `488.10 MB/s` | `2 allocs/op` |
+| **Open** (`XChaCha20-Poly1305`) | `100 KB` | `684.58 MB/s` | `2 allocs/op` |
+| **Open** (`XChaCha20-Poly1305`) | `1 MB` | `686.86 MB/s` | `2 allocs/op` |
+| **Open** (`XChaCha20-Poly1305`) | `10 MB` | `683.33 MB/s` | `2 allocs/op` |
+
+For large vaults, `verify --full` and `rekey` stream objects out of a single `git cat-file --batch` pipe into a bounded parallel worker pool (`GOMAXPROCS` capped at 16), and `rekey` streams newly encrypted objects directly into `git fast-import` with `O(workers)` memory footprint.
+
+---
+
+## How `githidecrypt` Compares
+
+| Feature | `githidecrypt` (Model 1) | `git-crypt` | `git-remote-gcrypt` |
+|---|---|---|---|
+| **Encrypts file contents** | ✅ XChaCha20-Poly1305 | ✅ AES-256-CTR/GCM | ✅ GPG / symmetric |
+| **Encrypts filenames & folder trees** | ✅ Completely hidden | ❌ Visible in repo tree | ✅ Hidden |
+| **Encrypts commits, authors & branches** | ✅ Neutral `sync` wrapper | ❌ Completely visible | ✅ Hidden |
+| **1 object = 1 individual encrypted file** | ✅ `objects/<2hex>/<62hex>.enc` | ⚠️ Repo file tree | ❌ Monolithic packfile |
+| **Transparent `git add/commit/push/pull`** | ✅ Native remote helper | ✅ Filter-based | ✅ Remote helper |
+| **Pure Go / Zero CGO** | ✅ Single static binaries | ❌ C++ + OpenSSL | ❌ Shell + GPG |
+| **Built-in `rekey` + Recovery Keys** | ✅ Native CLI support | ⚠️ Manual GPG rekey | ⚠️ Key rotation via full push |
 
 ---
 
 ## CLI Reference
 
-| Command | Purpose |
-|---|---|
-| `githidecrypt init [--remote origin] [--branch main] [--password-file \| --key-file] [--force] [url]` | Configure remote transport and local encryption key |
-| `githidecrypt clone [--branch main] [--password-file \| --key-file \| --recovery-key-file] <url> [dir]` | Verify key, clone vault, and checkout default branch |
-| `githidecrypt keygen --out <path> [--force]` | Generate a 32-byte random binary key file (`0600`) |
-| `githidecrypt unlock [--remote origin] [--password-file \| --key-file \| --recovery-key-file]` | Verify secret against remote `vault.json` and cache key locally |
-| `githidecrypt lock [--remote origin]` | Zero-overwrite and remove cached local key |
-| `githidecrypt rekey [--remote origin] [--password-file \| --key-file \| --recovery-key-file] [--new-password-file \| --new-key-file] [--purge-history]` | Rotate master key and re-encrypt every vault object and ref |
-| `githidecrypt recovery-key <create\|revoke> [--remote origin] [--out <path>]` | Create or revoke an exportable `GHC1-...` recovery key |
-| `githidecrypt status [--remote origin]` | Display remote config, object format, key status, and helper path |
-| `githidecrypt verify [--remote origin] [--full] [--password-file \| --key-file \| --recovery-key-file]` | Verify `vault.json` & `refs.enc` (`--full` checks all objects + graph) |
-| `githidecrypt mount [--init] [--foreground] [--allow-other] [--password-file \| --key-file] <cipher-dir> <mountpoint>` | Mount encrypted local workspace over Linux FUSE |
-| `githidecrypt umount <mountpoint>` | Unmount FUSE workspace |
+### Commands
 
-### Environment Variables (Non-Interactive Automation / CI)
+| Category | Command | Purpose |
+|---|---|---|
+| **Repository** | `githidecrypt init [--remote origin] [--branch main] [--password-file \| --key-file] [--force] [url]` | Configure remote transport and local encryption key |
+| **Repository** | `githidecrypt clone [--branch main] [--password-file \| --key-file \| --recovery-key-file] <url> [dir]` | Verify key, clone vault, and checkout default branch |
+| **Repository** | `githidecrypt status [--remote origin]` | Display remote config, object format, key status, and helper path |
+| **Repository** | `githidecrypt verify [--remote origin] [--full] [--password-file \| --key-file \| --recovery-key-file]` | Verify `vault.json` & `refs.enc` (`--full` audits all objects + graph) |
+| **Repository** | `githidecrypt rekey [--remote origin] [--password-file \| --key-file \| --recovery-key-file] [--new-password-file \| --new-key-file] [--purge-history]` | Rotate master key and re-encrypt every vault object and ref |
+| **Keys** | `githidecrypt keygen --out <path> [--force]` | Generate a 32-byte random binary key file (`0600`) |
+| **Keys** | `githidecrypt unlock [--remote origin] [--password-file \| --key-file \| --recovery-key-file]` | Verify secret against remote `vault.json` and cache key locally |
+| **Keys** | `githidecrypt lock [--remote origin]` | Zero-overwrite and remove cached local key |
+| **Keys** | `githidecrypt recovery-key <create\|revoke> [--remote origin] [--out <path>]` | Create or revoke an exportable `GHC1-...` recovery key |
+| **FUSE (Linux)** | `githidecrypt mount [--init] [--foreground] [--allow-other] [--password-file \| --key-file] <cipher-dir> <mountpoint>` | Mount encrypted local workspace over Linux FUSE |
+| **FUSE (Linux)** | `githidecrypt umount <mountpoint>` | Unmount FUSE workspace |
+
+### Environment Variables (Automation & CI)
 
 | Variable | Effect |
 |---|---|
@@ -322,35 +507,16 @@ githidecrypt umount ~/workspace
 
 ---
 
-## Security Model & Tradeoffs
+## Security, Development & License
 
-See [SECURITY.md](SECURITY.md) for the full threat model, cryptographic design, and key rotation runbook.
-
-- **What the remote cannot see**: File names, directory hierarchy, file contents, commit messages, authors, emails, timestamps, commit graph topology, branch names, and tag names.
-- **What the remote can observe**: Total repository size, approximate individual object sizes (plus 44-byte XChaCha20-Poly1305 framing overhead), number of encrypted objects, and push timestamps.
-- **Key custody**: Keys never leave the local machine. Losing your passphrase or binary key file makes the remote vault permanently unrecoverable.
-- **Local plaintext**: Without the optional FUSE mount, your normal Git working tree and `.git/` remain plaintext locally for speed and transparency. Use `githidecrypt lock` (or FUSE `mount` + full-disk encryption) if untrusted local users share the machine.
-
----
-
-## Development & Building
+See [SECURITY.md](SECURITY.md) for the complete threat model, cryptographic guarantees, observable metadata disclosure, and key-rotation runbook.
 
 ```bash
-# Build native binaries (CGO_ENABLED=0)
-make build
-
-# Cross-compile static Linux binaries (amd64 & arm64)
-make build-linux
-
-# Run full test suite with race detector, benchmarks, and go vet
-make test
-make bench
-make vet
-# Or directly: go test -run=^$ -bench=. -benchmem ./internal/crypto/...
+make build         # Build native binaries (CGO_ENABLED=0)
+make build-linux   # Cross-compile static Linux binaries (amd64 & arm64)
+make test          # Run full test suite with -race
+make bench         # Run Seal/Open crypto throughput benchmarks
+make vet           # Run go vet across all packages
 ```
 
----
-
-## License
-
-[MIT](LICENSE) — Copyright (c) 2026 Jonathan Hecl
+[MIT License](LICENSE) — Copyright (c) 2026 Jonathan Hecl

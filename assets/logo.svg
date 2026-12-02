@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 200" width="760" height="200" role="img" aria-label="githidecrypt logo">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="shield-stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="55%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="shield-fill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.05"/>
+    </linearGradient>
+    <radialGradient id="glow-left" cx="16%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-right" cx="85%" cy="25%" r="45%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.38"/>
+    </pattern>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="2" y="2" width="756" height="196" rx="20" fill="url(#bg-grad)" stroke="#2A3548" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="196" rx="20" fill="url(#dot-grid)"/>
+  <rect x="2" y="2" width="756" height="196" rx="20" fill="url(#glow-left)"/>
+  <rect x="2" y="2" width="756" height="196" rx="20" fill="url(#glow-right)"/>
+
+  <!-- Left Vault Shield + Lock Arch + Git Graph Emblem -->
+  <g transform="translate(46, 26)">
+    <!-- Lock shackle arch integrated above shield -->
+    <path d="M 44 30 L 44 21 C 44 8 80 8 80 21 L 80 30" fill="none" stroke="url(#shield-stroke)" stroke-width="3.5" stroke-linecap="round"/>
+
+    <!-- Vault shield body -->
+    <path d="M 62 22 L 112 40 L 112 84 C 112 117 89 138 62 148 C 35 138 12 117 12 84 L 12 40 Z"
+          fill="url(#shield-fill)" stroke="url(#shield-stroke)" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M 62 31 L 103 46 L 103 83 C 103 111 84 128 62 138 C 40 128 21 111 21 83 L 21 46 Z"
+          fill="#0B1220" fill-opacity="0.72" stroke="#1E293B" stroke-width="1.2"/>
+
+    <!-- Stylized Git commit graph inside shield -->
+    <!-- Main branch vertical line -->
+    <line x1="48" y1="54" x2="48" y2="112" stroke="#34D399" stroke-width="3.5" stroke-linecap="round"/>
+    <!-- Feature branch curve -->
+    <path d="M 48 96 C 48 80 78 86 78 68" fill="none" stroke="#22D3EE" stroke-width="3.2" stroke-linecap="round"/>
+    <!-- Commit nodes -->
+    <circle cx="48" cy="54" r="6.5" fill="#0B1220" stroke="#34D399" stroke-width="3"/>
+    <circle cx="48" cy="112" r="6.5" fill="#0B1220" stroke="#A78BFA" stroke-width="3"/>
+    <circle cx="78" cy="68" r="6.5" fill="#0B1220" stroke="#22D3EE" stroke-width="3"/>
+    <circle cx="48" cy="54" r="2.3" fill="#34D399"/>
+    <circle cx="48" cy="112" r="2.3" fill="#A78BFA"/>
+    <circle cx="78" cy="68" r="2.3" fill="#22D3EE"/>
+  </g>
+
+  <!-- Right Wordmark & Metadata -->
+  <g transform="translate(204, 0)">
+    <!-- Wordmark -->
+    <text x="0" y="88" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="-1.2">
+      <tspan fill="#F8FAFC">git</tspan><tspan fill="#34D399">hide</tspan><tspan fill="#22D3EE">crypt</tspan>
+    </text>
+
+    <!-- Tagline -->
+    <text x="2" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#94A3B8">
+      Client-side encrypted Git vaults · Remote sees nothing
+    </text>
+
+    <!-- Crypto & Architecture Pills -->
+    <g transform="translate(0, 138)">
+      <rect x="0" y="0" width="154" height="28" rx="14" fill="#0F172A" stroke="#10B981" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="77" y="18" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11.5" font-weight="600" fill="#6EE7B7">XChaCha20-Poly1305</text>
+
+      <rect x="164" y="0" width="134" height="28" rx="14" fill="#0F172A" stroke="#06B6D4" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="231" y="18" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11.5" font-weight="600" fill="#67E8F9">Argon2id + HKDF</text>
+
+      <rect x="308" y="0" width="148" height="28" rx="14" fill="#0F172A" stroke="#818CF8" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="382" y="18" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11.5" font-weight="600" fill="#C7D2FE">Pure Go · Zero CGO</text>
+    </g>
+  </g>
+</svg>
