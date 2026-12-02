@@ -42,6 +42,26 @@
 
 ---
 
+## Transparent Git Usage (No FUSE Required)
+
+**You do not need FUSE to get full client-side encryption.** In the standard workflow, `git-remote-githidecrypt` intercepts `git push`, `git pull`, and `git fetch` transparently:
+
+```bash
+# 1. Initialize encryption and configure the remote
+githidecrypt init git@github.com:your-user/your-opaque-repo.git
+# (Or inside an existing repo that already has an 'origin' remote: githidecrypt init)
+
+# 2. Work with standard Git commands — no FUSE mount required
+git add .
+git commit -m "secret message"
+git push -u origin main
+```
+
+- **What happens automatically**: Git commits locally as usual, and when you push, `git-remote-githidecrypt` encrypts every `blob`, `tree`, `commit`, `tag`, and branch name individually before uploading to the single neutral remote branch.
+- **When to use FUSE (`mount`/`umount`)**: Only if you *also* want local files encrypted at rest on disk on Linux. For normal transparent Git workflows (humans, CI, and AI agents on Linux or macOS), FUSE is completely optional.
+
+---
+
 ## Architecture (Model 1: Encrypted Object Vault)
 
 Instead of exposing plaintext trees or commit graphs, `githidecrypt` stores an **opaque vault** inside a single neutral remote branch (`main` by default). Every local Git object becomes an individually encrypted file on the remote:
@@ -322,9 +342,11 @@ make build
 # Cross-compile static Linux binaries (amd64 & arm64)
 make build-linux
 
-# Run full test suite with race detector and go vet
+# Run full test suite with race detector, benchmarks, and go vet
 make test
+make bench
 make vet
+# Or directly: go test -run=^$ -bench=. -benchmem ./internal/crypto/...
 ```
 
 ---

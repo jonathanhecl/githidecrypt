@@ -453,6 +453,142 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 	})
 }
 
+func TestTransparentWorkflowAndRemoteOpacity(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping transparent workflow E2E test in -short mode")
+	}
+
+	binDir := t.TempDir()
+	helperBin := filepath.Join(binDir, "git-remote-githidecrypt")
+	buildCmd := exec.Command("go", "build", "-o", helperBin, "../../cmd/git-remote-githidecrypt")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build git-remote-githidecrypt: %v\n%s", err, string(out))
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	tmp := t.TempDir()
+	passFile := filepath.Join(tmp, "vault.pass")
+	if err := os.WriteFile(passFile, []byte("transparent-e2e-strong-passphrase\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bareRemote := filepath.Join(tmp, "bare-remote.git")
+	workDir := filepath.Join(tmp, "workspace")
+	cloneDir := filepath.Join(tmp, "clone-check")
+
+	if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initialize encryption (no FUSE mount).
+	if _, errOut, code := runCLI(t, workDir, "init", "--password-file", passFile, bareRemote); code != 0 {
+		t.Fatalf("init failed: %s", errOut)
+	}
+
+	// 2. Create nested directories and files with sensitive names and contents.
+	files := map[string]string{
+		"docs/roadmap.md":          "# Q4 Acquisition Plan\nTarget: Acme Corp\n",
+		"secrets/credentials.yaml": "db_password: hunter2-production\n",
+		"src/auth_vault/token.go":  "package authvault\nconst SigningSecret = \"internal-hmac\"\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(workDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Use standard Git commands exclusively.
+	runGitTest(t, workDir, "config", "user.name", "Secret Author")
+	runGitTest(t, workDir, "config", "user.email", "author@private.internal")
+	runGitTest(t, workDir, "add", ".")
+	runGitTest(t, workDir, "commit", "-m", "Secret launch roadmap")
+
+	runGitTest(t, workDir, "checkout", "-b", "feature/confidential-billing")
+	billingPath := filepath.Join(workDir, "billing", "stripe.env")
+	if err := os.MkdirAll(filepath.Dir(billingPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(billingPath, []byte("STRIPE_LIVE_KEY=sk_live_topsecret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, workDir, "add", ".")
+	runGitTest(t, workDir, "commit", "-m", "Add billing API keys")
+	runGitTest(t, workDir, "checkout", "main")
+
+	runGitTest(t, workDir, "push", "-u", "origin", "main")
+	runGitTest(t, workDir, "push", "origin", "feature/confidential-billing")
+
+	// 4. Audit the bare remote repository: only opaque objects, refs.enc, vault.json, and neutral metadata.
+	refsOut := runGitTest(t, bareRemote, "show-ref")
+	expectedRefLine := runGitTest(t, bareRemote, "rev-parse", "refs/heads/main") + " refs/heads/main"
+	if refsOut != expectedRefLine {
+		t.Fatalf("remote exposed unexpected refs:\n%s", refsOut)
+	}
+
+	logMeta := runGitTest(t, bareRemote, "log", "--format=%an|%ae|%at|%cn|%ce|%ct|%s", "main")
+	for _, line := range strings.Split(logMeta, "\n") {
+		if line != "githidecrypt|noreply@githidecrypt.local|0|githidecrypt|noreply@githidecrypt.local|0|sync" {
+			t.Fatalf("remote commit leaked metadata: %q", line)
+		}
+	}
+
+	treeNames := strings.Split(runGitTest(t, bareRemote, "ls-tree", "-r", "--name-only", "main"), "\n")
+	if len(treeNames) < 5 {
+		t.Fatalf("expected encrypted objects + vault.json + refs.enc, got: %v", treeNames)
+	}
+	for _, p := range treeNames {
+		if p == "vault.json" || p == "refs.enc" {
+			continue
+		}
+		if !strings.HasPrefix(p, "objects/") || !strings.HasSuffix(p, ".enc") {
+			t.Fatalf("remote exposed non-encrypted path: %q", p)
+		}
+	}
+
+	allRemoteRaw := runGitTest(t, bareRemote, "cat-file", "--batch-all-objects", "--batch")
+	sensitiveTerms := []string{
+		"roadmap.md", "credentials.yaml", "token.go", "stripe.env",
+		"docs", "secrets", "auth_vault", "billing",
+		"Acquisition", "Acme Corp", "hunter2-production", "SigningSecret", "sk_live_topsecret",
+		"Secret launch roadmap", "Add billing API keys",
+		"Secret Author", "author@private.internal", "confidential-billing",
+	}
+	for _, term := range sensitiveTerms {
+		if strings.Contains(allRemoteRaw, term) {
+			t.Fatalf("remote opacity check failed: found plaintext %q in bare remote", term)
+		}
+	}
+
+	// 5. Clone into another directory and confirm exact files, commits, and branches roundtrip.
+	if _, errOut, code := runCLI(t, tmp, "clone", "--password-file", passFile, bareRemote, cloneDir); code != 0 {
+		t.Fatalf("clone failed: %s", errOut)
+	}
+	for rel, want := range files {
+		got, err := os.ReadFile(filepath.Join(cloneDir, rel))
+		if err != nil {
+			t.Fatalf("read cloned file %s: %v", rel, err)
+		}
+		if string(got) != want {
+			t.Fatalf("cloned file %s mismatch: got %q want %q", rel, string(got), want)
+		}
+	}
+	if got, want := runGitTest(t, cloneDir, "rev-parse", "main"), runGitTest(t, workDir, "rev-parse", "main"); got != want {
+		t.Fatalf("cloned main OID mismatch: got %s want %s", got, want)
+	}
+	if got, want := runGitTest(t, cloneDir, "rev-parse", "origin/feature/confidential-billing"), runGitTest(t, workDir, "rev-parse", "feature/confidential-billing"); got != want {
+		t.Fatalf("cloned branch OID mismatch: got %s want %s", got, want)
+	}
+	if msg := runGitTest(t, cloneDir, "log", "-n", "1", "--format=%s", "main"); msg != "Secret launch roadmap" {
+		t.Fatalf("cloned commit message mismatch: %q", msg)
+	}
+}
+
 func runCLI(t *testing.T, dir string, args ...string) (string, string, int) {
 	t.Helper()
 	t.Chdir(dir)
