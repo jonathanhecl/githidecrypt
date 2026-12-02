@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -325,5 +326,133 @@ func TestLocalKeyLifecycleAndKeygen(t *testing.T) {
 	}
 	if _, err := LoadLocalKey(gitDir, "origin"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected ErrNotExist after DeleteLocalKey, got %v", err)
+	}
+}
+
+func TestSealOpenWithNonceRoundtrip(t *testing.T) {
+	key := bytes.Repeat([]byte{0x31}, 32)
+	wrongKey := bytes.Repeat([]byte{0x32}, 32)
+	nonce := bytes.Repeat([]byte{0x77}, 24)
+	wrongNonce := bytes.Repeat([]byte{0x78}, 24)
+	aad := []byte("githidecrypt:nonce-test")
+
+	cases := []struct {
+		name      string
+		plaintext []byte
+	}{
+		{name: "empty", plaintext: []byte{}},
+		{name: "utf8", plaintext: []byte("archivo-secreto-ñandú.txt")},
+		{name: "binary", plaintext: []byte{0x00, 0x01, 0xfe, 0xff}},
+		{name: "large", plaintext: bytes.Repeat([]byte("X"), 64*1024)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ct, err := SealWithNonce(key, nonce, tc.plaintext, aad)
+			if err != nil {
+				t.Fatalf("SealWithNonce: %v", err)
+			}
+			got, err := OpenWithNonce(key, nonce, ct, aad)
+			if err != nil {
+				t.Fatalf("OpenWithNonce: %v", err)
+			}
+			if !bytes.Equal(got, tc.plaintext) {
+				t.Fatalf("roundtrip mismatch")
+			}
+			if _, err := OpenWithNonce(wrongKey, nonce, ct, aad); !errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("expected ErrDecryptionFailed for wrong key, got %v", err)
+			}
+			if _, err := OpenWithNonce(key, wrongNonce, ct, aad); !errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("expected ErrDecryptionFailed for wrong nonce, got %v", err)
+			}
+			if _, err := OpenWithNonce(key, nonce, ct, []byte("wrong-aad")); !errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("expected ErrDecryptionFailed for wrong aad, got %v", err)
+			}
+		})
+	}
+}
+
+func TestRecoveryKeyFormatParseAndWrap(t *testing.T) {
+	rk, err := GenerateRecoveryKey()
+	if err != nil {
+		t.Fatalf("GenerateRecoveryKey: %v", err)
+	}
+	formatted, err := FormatRecoveryKey(rk)
+	if err != nil {
+		t.Fatalf("FormatRecoveryKey: %v", err)
+	}
+	if !strings.HasPrefix(formatted, RecoveryKeyPrefix+"-") {
+		t.Fatalf("expected prefix %s-, got %q", RecoveryKeyPrefix, formatted)
+	}
+
+	parsed, err := ParseRecoveryKey("  " + strings.ToLower(formatted) + "\n")
+	if err != nil {
+		t.Fatalf("ParseRecoveryKey: %v", err)
+	}
+	if !bytes.Equal(parsed, rk) {
+		t.Fatal("parsed recovery key mismatch")
+	}
+
+	for _, bad := range []string{"", "WRONG-AAAA", "GHC1-TOOSHORT"} {
+		if _, err := ParseRecoveryKey(bad); !errors.Is(err, ErrInvalidRecoveryKey) {
+			t.Fatalf("ParseRecoveryKey(%q) = %v, want ErrInvalidRecoveryKey", bad, err)
+		}
+	}
+
+	salt := bytes.Repeat([]byte{0xaa}, 32)
+	otherSalt := bytes.Repeat([]byte{0xbb}, 32)
+	mk := bytes.Repeat([]byte{0x55}, 32)
+	wrapped, err := WrapMasterKey(rk, mk, salt)
+	if err != nil {
+		t.Fatalf("WrapMasterKey: %v", err)
+	}
+
+	unwrapped, err := UnwrapMasterKey(rk, wrapped, salt)
+	if err != nil {
+		t.Fatalf("UnwrapMasterKey: %v", err)
+	}
+	if !bytes.Equal(unwrapped, mk) {
+		t.Fatal("unwrapped master key mismatch")
+	}
+
+	wrongRK, err := GenerateRecoveryKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UnwrapMasterKey(wrongRK, wrapped, salt); !errors.Is(err, ErrDecryptionFailed) {
+		t.Fatalf("expected ErrDecryptionFailed for wrong recovery key, got %v", err)
+	}
+	if _, err := UnwrapMasterKey(rk, wrapped, otherSalt); !errors.Is(err, ErrDecryptionFailed) {
+		t.Fatalf("expected ErrDecryptionFailed for mismatched salt AAD, got %v", err)
+	}
+
+	dir := t.TempDir()
+	rkPath := filepath.Join(dir, "recovery.key")
+	if err := WriteRecoveryKeyFile(rkPath, formatted, false); err != nil {
+		t.Fatalf("WriteRecoveryKeyFile: %v", err)
+	}
+	info, err := os.Stat(rkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("recovery key perm = %o, want 0600", info.Mode().Perm())
+	}
+	if err := WriteRecoveryKeyFile(rkPath, formatted, false); err == nil {
+		t.Fatal("expected overwrite refusal without force")
+	}
+	fromFile, err := ReadRecoveryKey(rkPath)
+	if err != nil {
+		t.Fatalf("ReadRecoveryKey: %v", err)
+	}
+	if !bytes.Equal(fromFile, rk) {
+		t.Fatal("ReadRecoveryKey mismatch")
+	}
+}
+
+func TestReadSecretNoEnv(t *testing.T) {
+	t.Setenv(EnvPassphrase, "old-env-secret")
+	if _, err := ReadSecret(KeySource{Interactive: false, NoEnv: true}); !errors.Is(err, ErrNoKeySource) {
+		t.Fatalf("expected ErrNoKeySource with NoEnv=true, got %v", err)
 	}
 }

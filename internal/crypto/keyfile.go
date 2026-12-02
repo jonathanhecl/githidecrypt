@@ -31,6 +31,10 @@ const (
 	EnvPasswordFile = "GITHIDECRYPT_PASSWORD_FILE"
 	// EnvPassphrase specifies a passphrase directly for automated environments.
 	EnvPassphrase = "GITHIDECRYPT_PASSPHRASE"
+	// EnvRecoveryKeyFile specifies a recovery key file path when CLI flags are omitted.
+	EnvRecoveryKeyFile = "GITHIDECRYPT_RECOVERY_KEY_FILE"
+	// EnvRecoveryKey specifies a formatted recovery key string directly.
+	EnvRecoveryKey = "GITHIDECRYPT_RECOVERY_KEY"
 )
 
 var (
@@ -49,6 +53,7 @@ type KeySource struct {
 	Confirm      bool
 	MinLen       int
 	Prompt       string
+	NoEnv        bool
 }
 
 // ReadSecret resolves a raw secret from explicit files, environment variables, or /dev/tty.
@@ -67,14 +72,16 @@ func ReadSecret(src KeySource) ([]byte, error) {
 		return []byte(src.Passphrase), nil
 	}
 
-	if envKey := os.Getenv(EnvKeyFile); envKey != "" {
-		return readBinaryKeyFile(envKey)
-	}
-	if envPassFile := os.Getenv(EnvPasswordFile); envPassFile != "" {
-		return readPasswordFile(envPassFile)
-	}
-	if envPass := os.Getenv(EnvPassphrase); envPass != "" {
-		return []byte(envPass), nil
+	if !src.NoEnv {
+		if envKey := os.Getenv(EnvKeyFile); envKey != "" {
+			return readBinaryKeyFile(envKey)
+		}
+		if envPassFile := os.Getenv(EnvPasswordFile); envPassFile != "" {
+			return readPasswordFile(envPassFile)
+		}
+		if envPass := os.Getenv(EnvPassphrase); envPass != "" {
+			return []byte(envPass), nil
+		}
 	}
 
 	if !src.Interactive {
@@ -196,10 +203,11 @@ func GenerateKeyFile(path string, force bool) error {
 
 // LocalKeyRecord stores the derived master key and Argon2id metadata locally under .git/githidecrypt/remotes/.
 type LocalKeyRecord struct {
-	Version   int          `json:"version"`
-	MasterKey string       `json:"master_key"`
-	KDFParams Argon2Params `json:"kdf_params"`
-	KeyCheck  string       `json:"key_check"`
+	Version          int          `json:"version"`
+	MasterKey        string       `json:"master_key"`
+	KDFParams        Argon2Params `json:"kdf_params"`
+	KeyCheck         string       `json:"key_check"`
+	RecoverySlotData string       `json:"recovery_slot,omitempty"`
 }
 
 // MasterKeyBytes decodes the stored base64 master key.
