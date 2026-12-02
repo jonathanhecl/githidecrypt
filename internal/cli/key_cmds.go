@@ -38,12 +38,13 @@ func runUnlock(args []string, stdout, stderr io.Writer) error {
 	remoteName := fs.String("remote", "origin", "Git remote name")
 	passwordFile := fs.String("password-file", "", "Read passphrase from file")
 	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file")
+	recoveryKeyFile := fs.String("recovery-key-file", "", "Read formatted recovery key (GHC1-...) from file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	if *passwordFile != "" && *keyFile != "" {
-		return crypto.ErrConflictingKeySources
+	if err := validateSecretFlags(*passwordFile, *keyFile, *recoveryKeyFile); err != nil {
+		return err
 	}
 
 	ctx, err := resolveRemoteContext(".", *remoteName)
@@ -60,13 +61,7 @@ func runUnlock(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("remote %q has no initialized githidecrypt vault yet", *remoteName)
 	}
 
-	secret, err := readSecretForCommand(*passwordFile, *keyFile, false, fmt.Sprintf("Enter githidecrypt passphrase for %s: ", *remoteName))
-	if err != nil {
-		return err
-	}
-	defer crypto.ZeroBytes(secret)
-
-	mk, ks, err := deriveAndVerifyKeySet(secret, snap.Header)
+	mk, ks, err := unlockKeySetFromHeader(snap.Header, *passwordFile, *keyFile, *recoveryKeyFile, fmt.Sprintf("Enter githidecrypt passphrase for %s: ", *remoteName))
 	if err != nil {
 		return err
 	}

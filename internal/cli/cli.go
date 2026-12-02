@@ -39,6 +39,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runUnlock(rest, stdout, stderr)
 	case "lock":
 		err = runLock(rest, stdout, stderr)
+	case "rekey":
+		err = runRekey(rest, stdout, stderr)
+	case "recovery-key":
+		err = runRecoveryKey(rest, stdout, stderr)
 	case "status":
 		err = runStatus(rest, stdout, stderr)
 	case "verify":
@@ -73,15 +77,17 @@ Usage:
   githidecrypt <command> [options]
 
 Repository commands:
-  init      Initialize encryption for a local Git repository and remote
-  clone     Clone an encrypted remote repository
-  status    Show encryption and key status for a configured remote
-  verify    Verify remote vault integrity and decrypt-check every object
+  init          Initialize encryption for a local Git repository and remote
+  clone         Clone an encrypted remote repository
+  status        Show encryption and key status for a configured remote
+  verify        Verify remote vault integrity (--full checks all objects)
+  rekey         Rotate the vault master key and re-encrypt all objects & refs
 
 Key management commands:
-  keygen    Generate a 32-byte random binary key file
-  unlock    Derive and cache the remote master key locally in .git/
-  lock      Wipe and remove the cached local key for a remote
+  keygen        Generate a 32-byte random binary key file
+  unlock        Derive and cache the remote master key locally in .git/
+  lock          Wipe and remove the cached local key for a remote
+  recovery-key  Create or revoke an exportable emergency recovery key
 
 Optional FUSE workspace (Linux):
   mount     Mount an encrypted directory as a plaintext FUSE workspace
@@ -161,6 +167,64 @@ func deriveAndVerifyKeySet(secret []byte, hdr *vault.Header) ([]byte, *crypto.Ke
 		return nil, nil, err
 	}
 	return mk, ks, nil
+}
+
+func validateSecretFlags(passwordFile, keyFile, recoveryKeyFile string) error {
+	if passwordFile != "" && keyFile != "" {
+		return crypto.ErrConflictingKeySources
+	}
+	count := 0
+	for _, v := range []string{passwordFile, keyFile, recoveryKeyFile} {
+		if v != "" {
+			count++
+		}
+	}
+	if count > 1 {
+		return fmt.Errorf("flags --password-file, --key-file, and --recovery-key-file are mutually exclusive")
+	}
+	return nil
+}
+
+func unlockKeySetFromHeader(hdr *vault.Header, passwordFile, keyFile, recoveryKeyFile, prompt string) ([]byte, *crypto.KeySet, error) {
+	if recoveryKeyFile != "" {
+		rk, err := crypto.ReadRecoveryKey(recoveryKeyFile)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer crypto.ZeroBytes(rk)
+		mk, err := hdr.RecoverMasterKey(rk)
+		if err != nil {
+			return nil, nil, err
+		}
+		ks, err := crypto.DeriveKeySet(mk, hdr.KDFParams.Salt)
+		if err != nil {
+			crypto.ZeroBytes(mk)
+			return nil, nil, err
+		}
+		return mk, ks, nil
+	}
+	secret, err := readSecretForCommand(passwordFile, keyFile, false, prompt)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer crypto.ZeroBytes(secret)
+	return deriveAndVerifyKeySet(secret, hdr)
+}
+
+func newProgressPrinter(w io.Writer, label string) vault.ProgressFunc {
+	return func(done, total int) {
+		if total <= 0 {
+			return
+		}
+		step := total / 10
+		if step < 1 {
+			step = 1
+		}
+		if done == 1 || done == total || done%step == 0 {
+			pct := (done * 100) / total
+			_, _ = fmt.Fprintf(w, "%s: %d/%d (%d%%)\n", label, done, total, pct)
+		}
+	}
 }
 
 func pathWithExeDir() string {

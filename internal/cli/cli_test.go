@@ -42,7 +42,12 @@ func TestCLIUnitFlagsAndHelp(t *testing.T) {
 			{"init", "--password-file", "p", "--key-file", "k", "/tmp/r"},
 			{"clone", "--password-file", "p", "--key-file", "k", "/tmp/r"},
 			{"unlock", "--password-file", "p", "--key-file", "k"},
+			{"unlock", "--password-file", "p", "--recovery-key-file", "r"},
 			{"verify", "--password-file", "p", "--key-file", "k"},
+			{"verify", "--key-file", "k", "--recovery-key-file", "r"},
+			{"rekey", "--password-file", "p", "--key-file", "k"},
+			{"rekey", "--new-password-file", "np", "--new-key-file", "nk"},
+			{"recovery-key", "create", "--password-file", "p", "--key-file", "k"},
 			{"mount", "--password-file", "p", "--key-file", "k", "/tmp/a", "/tmp/b"},
 		} {
 			var out, errBuf bytes.Buffer
@@ -218,6 +223,232 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 			t.Fatal("expected init on existing vault without --force to fail")
 		} else if !strings.Contains(errOut, "already contains a githidecrypt vault") {
 			t.Fatalf("unexpected error for duplicate init: %s", errOut)
+		}
+	})
+
+	t.Run("rekey-password-to-keyfile-and-purge-history", func(t *testing.T) {
+		tmp := t.TempDir()
+		oldPass := filepath.Join(tmp, "old.pass")
+		newPass := filepath.Join(tmp, "new.pass")
+		newKey := filepath.Join(tmp, "rotated.key")
+		bareRemote := filepath.Join(tmp, "remote.git")
+		repoA := filepath.Join(tmp, "repoA")
+		repoB := filepath.Join(tmp, "repoB")
+
+		if err := os.WriteFile(oldPass, []byte("initial-very-long-passphrase\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(newPass, []byte("rotated-very-long-passphrase\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, errOut, code := runCLI(t, repoA, "init", "--password-file", oldPass, bareRemote); code != 0 {
+			t.Fatalf("init failed: %s", errOut)
+		}
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "app.txt"), []byte("v1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", "app.txt")
+		runGitTest(t, repoA, "commit", "-m", "v1 commit")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		if _, errOut, code := runCLI(t, tmp, "keygen", "--out", newKey); code != 0 {
+			t.Fatalf("keygen failed: %s", errOut)
+		}
+
+		// Rotate from oldPass -> newKey (fast-forward).
+		out, errOut, code := runCLI(t, repoA, "rekey", "--new-key-file", newKey)
+		if code != 0 {
+			t.Fatalf("rekey to keyfile failed (%d): %s\n%s", code, out, errOut)
+		}
+		if !strings.Contains(out, "Re-encrypting objects:") || !strings.Contains(out, "Rekey complete") {
+			t.Fatalf("expected progress and summary in rekey output, got:\n%s", out)
+		}
+
+		// Old password must fail on clone; new keyfile clones cleanly.
+		if _, _, code := runCLI(t, tmp, "clone", "--password-file", oldPass, bareRemote, filepath.Join(tmp, "failOld")); code == 0 {
+			t.Fatal("expected clone with old password after rekey to fail")
+		}
+		if _, errOut, code := runCLI(t, tmp, "clone", "--key-file", newKey, bareRemote, repoB); code != 0 {
+			t.Fatalf("clone with new keyfile failed: %s", errOut)
+		}
+
+		// Push from repoB after rekey still works transparently.
+		runGitTest(t, repoB, "config", "user.name", "Bob")
+		runGitTest(t, repoB, "config", "user.email", "bob@example.com")
+		if err := os.WriteFile(filepath.Join(repoB, "app.txt"), []byte("v2"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoB, "add", "app.txt")
+		runGitTest(t, repoB, "commit", "-m", "v2 commit")
+		runGitTest(t, repoB, "push")
+
+		// Second rotation with --purge-history using newPass.
+		out, errOut, code = runCLI(t, repoB, "rekey", "--new-password-file", newPass, "--purge-history")
+		if code != 0 {
+			t.Fatalf("rekey --purge-history failed (%d): %s\n%s", code, out, errOut)
+		}
+		if count := runGitTest(t, bareRemote, "rev-list", "--count", "main"); count != "1" {
+			t.Fatalf("expected bare remote to have 1 commit after --purge-history, got %s", count)
+		}
+		out, errOut, code = runCLI(t, repoB, "verify", "--full")
+		if code != 0 || !strings.Contains(out, "Mode:         full") {
+			t.Fatalf("verify --full after rekey failed (%d): %s\n%s", code, out, errOut)
+		}
+	})
+
+	t.Run("verify-quick-and-full-tamper", func(t *testing.T) {
+		tmp := t.TempDir()
+		passFile := filepath.Join(tmp, "pass.txt")
+		if err := os.WriteFile(passFile, []byte("verify-full-passphrase\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bareRemote := filepath.Join(tmp, "remote.git")
+		repo := filepath.Join(tmp, "repo")
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, errOut, code := runCLI(t, repo, "init", "--password-file", passFile, bareRemote); code != 0 {
+			t.Fatalf("init failed: %s", errOut)
+		}
+		runGitTest(t, repo, "config", "user.name", "Alice")
+		runGitTest(t, repo, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repo, "data.txt"), []byte("integrity-check"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repo, "add", "data.txt")
+		runGitTest(t, repo, "commit", "-m", "data")
+		runGitTest(t, repo, "push", "-u", "origin", "main")
+
+		// Quick verify passes.
+		out, errOut, code := runCLI(t, repo, "verify")
+		if code != 0 || !strings.Contains(out, "Mode:         quick") {
+			t.Fatalf("verify quick failed (%d): %s\n%s", code, out, errOut)
+		}
+
+		// Full verify passes with progress.
+		out, errOut, code = runCLI(t, repo, "verify", "--full")
+		if code != 0 || !strings.Contains(out, "Mode:         full") || !strings.Contains(out, "Reachable:    3") {
+			t.Fatalf("verify --full failed (%d): %s\n%s", code, out, errOut)
+		}
+
+		// Corrupt an encrypted object in bareRemote; verify --full MUST fail.
+		tip := runGitTest(t, bareRemote, "rev-parse", "main")
+		treeLines := strings.Split(runGitTest(t, bareRemote, "ls-tree", "-r", "--name-only", tip), "\n")
+		var objPath string
+		for _, p := range treeLines {
+			if strings.HasPrefix(p, "objects/") {
+				objPath = p
+				break
+			}
+		}
+		blobOID := runGitTest(t, bareRemote, "rev-parse", tip+":"+objPath)
+		var rawObj []byte
+		if err := gitexec.CatFileBatch(bareRemote, []string{blobOID}, func(o gitexec.RawObject) error {
+			rawObj = o.Content
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tampered := append([]byte(nil), rawObj...)
+		tampered[len(tampered)-1] ^= 0xff
+		if _, err := gitexec.FastImportCommit(bareRemote, "main", tip, []gitexec.FastImportFile{
+			{Path: objPath, Data: tampered},
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, errOut, code := runCLI(t, repo, "verify", "--full"); code == 0 {
+			t.Fatal("expected verify --full to fail after 1-byte object corruption")
+		} else if !strings.Contains(errOut, "integrity check failed") {
+			t.Fatalf("unexpected error on tampered verify --full: %s", errOut)
+		}
+	})
+
+	t.Run("recovery-key-create-unlock-clone-rekey-revoke", func(t *testing.T) {
+		tmp := t.TempDir()
+		pass1 := filepath.Join(tmp, "pass1.txt")
+		pass2 := filepath.Join(tmp, "pass2.txt")
+		rkFile := filepath.Join(tmp, "recovery.txt")
+		rkFile2 := filepath.Join(tmp, "recovery2.txt")
+		bareRemote := filepath.Join(tmp, "remote.git")
+		repoA := filepath.Join(tmp, "repoA")
+		repoB := filepath.Join(tmp, "repoB")
+
+		if err := os.WriteFile(pass1, []byte("primary-passphrase-one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pass2, []byte("rotated-passphrase-two\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, errOut, code := runCLI(t, repoA, "init", "--password-file", pass1, bareRemote); code != 0 {
+			t.Fatalf("init failed: %s", errOut)
+		}
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "notes.txt"), []byte("recovery-test"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", "notes.txt")
+		runGitTest(t, repoA, "commit", "-m", "commit")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		// Create recovery key.
+		if _, errOut, code := runCLI(t, repoA, "recovery-key", "create", "--out", rkFile); code != 0 {
+			t.Fatalf("recovery-key create failed: %s", errOut)
+		}
+
+		// Lock and unlock via recovery key.
+		if _, errOut, code := runCLI(t, repoA, "lock"); code != 0 {
+			t.Fatalf("lock failed: %s", errOut)
+		}
+		if _, errOut, code := runCLI(t, repoA, "unlock", "--recovery-key-file", rkFile); code != 0 {
+			t.Fatalf("unlock via recovery key failed: %s", errOut)
+		}
+
+		// Clone via recovery key.
+		if _, errOut, code := runCLI(t, tmp, "clone", "--recovery-key-file", rkFile, bareRemote, repoB); code != 0 {
+			t.Fatalf("clone via recovery key failed: %s", errOut)
+		}
+
+		// Rekey using recovery key as old secret -> pass2; old recovery key must be invalidated.
+		out, errOut, code := runCLI(t, repoA, "rekey", "--recovery-key-file", rkFile, "--new-password-file", pass2)
+		if code != 0 {
+			t.Fatalf("rekey via recovery key failed (%d): %s\n%s", code, out, errOut)
+		}
+		if !strings.Contains(out, "previous recovery key was invalidated") {
+			t.Fatalf("expected invalidated recovery key notice, got:\n%s", out)
+		}
+		if _, _, code := runCLI(t, repoA, "unlock", "--recovery-key-file", rkFile); code == 0 {
+			t.Fatal("expected old recovery key to fail after rekey")
+		}
+
+		// Create a new recovery key, then revoke it and verify unlock fails.
+		if _, errOut, code := runCLI(t, repoA, "recovery-key", "create", "--out", rkFile2); code != 0 {
+			t.Fatalf("recovery-key create 2 failed: %s", errOut)
+		}
+		if _, errOut, code := runCLI(t, repoA, "recovery-key", "revoke"); code != 0 {
+			t.Fatalf("recovery-key revoke failed: %s", errOut)
+		}
+		if _, _, code := runCLI(t, repoA, "unlock", "--recovery-key-file", rkFile2); code == 0 {
+			t.Fatal("expected revoked recovery key to fail")
 		}
 	})
 }

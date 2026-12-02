@@ -55,14 +55,16 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 func runVerify(args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("verify", stderr)
 	remoteName := fs.String("remote", "origin", "Git remote name")
+	full := fs.Bool("full", false, "Decrypt and verify every object, Git OID hash, and full ref graph")
 	passwordFile := fs.String("password-file", "", "Read passphrase from file if local key is locked")
 	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file if local key is locked")
+	recoveryKeyFile := fs.String("recovery-key-file", "", "Read formatted recovery key (GHC1-...) if local key is locked")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	if *passwordFile != "" && *keyFile != "" {
-		return crypto.ErrConflictingKeySources
+	if err := validateSecretFlags(*passwordFile, *keyFile, *recoveryKeyFile); err != nil {
+		return err
 	}
 
 	ctx, err := resolveRemoteContext(".", *remoteName)
@@ -80,19 +82,17 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	}
 
 	var ks *crypto.KeySet
-	if rec, loadErr := crypto.LoadLocalKey(ctx.GitDir, *remoteName); loadErr == nil {
-		ks, err = rec.DeriveLocalKeySet()
-		if err != nil {
-			return err
+	if *passwordFile == "" && *keyFile == "" && *recoveryKeyFile == "" {
+		if rec, loadErr := crypto.LoadLocalKey(ctx.GitDir, *remoteName); loadErr == nil {
+			ks, err = rec.DeriveLocalKeySet()
+			if err != nil {
+				return err
+			}
 		}
-	} else {
-		secret, secErr := readSecretForCommand(*passwordFile, *keyFile, false, fmt.Sprintf("Enter githidecrypt passphrase for %s: ", *remoteName))
-		if secErr != nil {
-			return secErr
-		}
-		defer crypto.ZeroBytes(secret)
+	}
+	if ks == nil {
 		var mk []byte
-		mk, ks, err = deriveAndVerifyKeySet(secret, snap.Header)
+		mk, ks, err = unlockKeySetFromHeader(snap.Header, *passwordFile, *keyFile, *recoveryKeyFile, fmt.Sprintf("Enter githidecrypt passphrase for %s: ", *remoteName))
 		if err != nil {
 			return err
 		}
@@ -100,15 +100,31 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	}
 	defer ks.Zero()
 
-	report, err := store.VerifyAll(snap, ks)
+	var report *vault.VerifyReport
+	if *full {
+		report, err = store.VerifyFull(snap, ks, newProgressPrinter(stdout, "Verifying objects"))
+	} else {
+		report, err = store.VerifyQuick(snap, ks)
+	}
 	if err != nil {
 		return err
 	}
 
 	_, _ = fmt.Fprintf(stdout, "Vault verified OK\n")
+	if report.Full {
+		_, _ = fmt.Fprintf(stdout, "Mode:         full\n")
+	} else {
+		_, _ = fmt.Fprintf(stdout, "Mode:         quick (use --full to decrypt-check all objects and ref graph)\n")
+	}
 	_, _ = fmt.Fprintf(stdout, "ObjectFormat: %s\n", report.ObjectFormat)
 	_, _ = fmt.Fprintf(stdout, "Head:         %s\n", report.Head)
 	_, _ = fmt.Fprintf(stdout, "Refs:         %d\n", report.RefCount)
 	_, _ = fmt.Fprintf(stdout, "Objects:      %d\n", report.ObjectCount)
+	if report.Full {
+		_, _ = fmt.Fprintf(stdout, "Reachable:    %d\n", report.ReachableObjects)
+		if report.OrphanObjects > 0 {
+			_, _ = fmt.Fprintf(stdout, "Orphans:      %d\n", report.OrphanObjects)
+		}
+	}
 	return nil
 }
