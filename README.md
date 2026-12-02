@@ -115,13 +115,14 @@ opaque-remote.git/  (branch: main ONLY)
 
 ### 1. Install Both Binaries
 
-**Recommended (One-Liner Install):**
+<img src="https://img.shields.io/badge/Recommended-One--Liner_Install_%E2%80%A2_No_Sudo-10B981?style=for-the-badge&logo=gnubash&logoColor=white" alt="Recommended One-Liner Install" />
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/jonathanhecl/githidecrypt/main/install.sh | sh
-```
-
-This builds pure-Go (`CGO_ENABLED=0`) binaries and installs both `githidecrypt` and `git-remote-githidecrypt` into `~/.local/bin` without `sudo`. Pass `--system` to install to `/usr/local/bin` (`| sh -s -- --system`) or `--uninstall` to remove them (`| sh -s -- --uninstall`).
+> [!TIP]
+> **Easiest way to install (`~/.local/bin`, no `sudo` required):**
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/jonathanhecl/githidecrypt/main/install.sh | sh
+> ```
+> Builds static pure-Go (`CGO_ENABLED=0`) binaries for both `githidecrypt` and `git-remote-githidecrypt`. Pass `--system` to install to `/usr/local/bin` (`| sh -s -- --system`) or `--uninstall` to remove them (`| sh -s -- --uninstall`).
 
 <details>
 <summary><strong>Other installation options (local checkout, Go install, cross-compile)</strong></summary>
