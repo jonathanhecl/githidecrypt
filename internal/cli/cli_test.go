@@ -29,6 +29,22 @@ func TestCLIUnitFlagsAndHelp(t *testing.T) {
 		if !strings.Contains(out.String(), "githidecrypt ") {
 			t.Fatalf("unexpected version output: %s", out.String())
 		}
+
+		prevVer, prevDate := Version, BuildDate
+		t.Cleanup(func() {
+			Version = prevVer
+			BuildDate = prevDate
+		})
+		Version = "2026.12.02-010000+abc1234"
+		BuildDate = "2026-12-02T01:00:00-0300"
+		out.Reset()
+		if code := Run([]string{"--version"}, &out, &errBuf); code != 0 {
+			t.Fatalf("--version exit code = %d", code)
+		}
+		want := "githidecrypt 2026.12.02-010000+abc1234 (built 2026-12-02T01:00:00-0300)\n"
+		if out.String() != want {
+			t.Fatalf("--version = %q, want %q", out.String(), want)
+		}
 	})
 
 	t.Run("unknown-command", func(t *testing.T) {

@@ -17,6 +17,16 @@ import (
 // Version is overridden at build time with -ldflags "-X github.com/jonathanhecl/githidecrypt/internal/cli.Version=...".
 var Version = "dev"
 
+// BuildDate is overridden at build time with -ldflags "-X github.com/jonathanhecl/githidecrypt/internal/cli.BuildDate=...".
+var BuildDate = ""
+
+func versionString() string {
+	if BuildDate != "" {
+		return fmt.Sprintf("githidecrypt %s (built %s)", Version, BuildDate)
+	}
+	return fmt.Sprintf("githidecrypt %s", Version)
+}
+
 // interactivePasswordReader is an optional test hook overriding TTY passphrase prompts.
 var interactivePasswordReader func(prompt string, confirm bool, minLen int) ([]byte, error)
 
@@ -55,7 +65,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "umount", "unmount":
 		err = runUmount(rest, stdout, stderr)
 	case "version", "-v", "--version":
-		_, _ = fmt.Fprintf(stdout, "githidecrypt %s\n", Version)
+		_, _ = fmt.Fprintln(stdout, versionString())
 		return 0
 	case "help", "-h", "--help":
 		printUsage(stdout)

@@ -114,10 +114,12 @@ if [ -z "$SRC_DIR" ]; then
   git clone --depth 1 "$REPO_URL" "$SRC_DIR"
 fi
 
-VERSION="$(git -C "$SRC_DIR" describe --tags --always --dirty 2>/dev/null || echo "dev")"
-LDFLAGS="-s -w -X github.com/jonathanhecl/githidecrypt/internal/cli.Version=$VERSION"
+GIT_REV="$(git -C "$SRC_DIR" describe --tags --always --dirty 2>/dev/null || echo "dev")"
+BUILD_DATE="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+VERSION="${VERSION:-$(date '+%Y.%m.%d-%H%M%S')+$GIT_REV}"
+LDFLAGS="-s -w -X github.com/jonathanhecl/githidecrypt/internal/cli.Version=$VERSION -X github.com/jonathanhecl/githidecrypt/internal/cli.BuildDate=$BUILD_DATE"
 
-echo "Building githidecrypt ($VERSION) with CGO_ENABLED=0..."
+echo "Building githidecrypt ($VERSION, built $BUILD_DATE) with CGO_ENABLED=0..."
 (
   cd "$SRC_DIR"
   CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "$TMP_DIR/githidecrypt" ./cmd/githidecrypt
