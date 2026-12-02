@@ -825,6 +825,142 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 			t.Fatalf("expected shadow repo to self-heal to sha256, got %q (err=%v)", gotFmt, err)
 		}
 	})
+
+	t.Run("init-force-overwrites-existing-vault-with-new-key-and-format", func(t *testing.T) {
+		tmp := t.TempDir()
+		pass1 := filepath.Join(tmp, "p1.pass")
+		pass2 := filepath.Join(tmp, "p2.pass")
+		if err := os.WriteFile(pass1, []byte("old-vault-passphrase-123\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pass2, []byte("new-vault-passphrase-456\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bareRemote := filepath.Join(tmp, "remote-sha256.git")
+		if err := gitexec.InitRepo(bareRemote, "sha256", "main", true); err != nil {
+			t.Fatal(err)
+		}
+
+		// RepoA initializes a sha1 local vault on the sha256 remote with pass1 and pushes old.txt.
+		repoA := filepath.Join(tmp, "repoA")
+		if err := gitexec.InitRepo(repoA, "sha1", "main", false); err != nil {
+			t.Fatal(err)
+		}
+		if _, errOut, code := runCLI(t, repoA, "init", "--password-file", pass1, bareRemote); code != 0 {
+			t.Fatalf("repoA init failed: %s", errOut)
+		}
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "old.txt"), []byte("old secret\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", ".")
+		runGitTest(t, repoA, "commit", "-m", "Old commit")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		// RepoB initializes with --force, --object-format=sha256, and pass2, overwriting the remote vault.
+		repoB := filepath.Join(tmp, "repoB")
+		if err := os.MkdirAll(repoB, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, errOut, code := runCLI(t, repoB, "init", "--force", "--object-format=sha256", "--password-file", pass2, bareRemote); code != 0 {
+			t.Fatalf("repoB init --force failed: %s", errOut)
+		}
+		runGitTest(t, repoB, "config", "user.name", "Bob")
+		runGitTest(t, repoB, "config", "user.email", "bob@example.com")
+		if err := os.WriteFile(filepath.Join(repoB, "new.txt"), []byte("fresh secret\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoB, "add", ".")
+		runGitTest(t, repoB, "commit", "-m", "Fresh sha256 repo")
+		runGitTest(t, repoB, "push", "-u", "origin", "main")
+
+		// Old passphrase must no longer work.
+		if _, _, code := runCLI(t, tmp, "clone", "--password-file", pass1, bareRemote, filepath.Join(tmp, "failOld")); code == 0 {
+			t.Fatal("expected clone with old passphrase to fail after init --force")
+		}
+
+		// New passphrase clones the fresh sha256 repo without old.txt.
+		repoC := filepath.Join(tmp, "repoC")
+		if _, errOut, code := runCLI(t, tmp, "clone", "--password-file", pass2, bareRemote, repoC); code != 0 {
+			t.Fatalf("clone with new passphrase failed: %s", errOut)
+		}
+		gitDirC, err := gitexec.GitDir(repoC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotFmt, err := gitexec.ObjectFormat(gitDirC); err != nil || gotFmt != "sha256" {
+			t.Fatalf("repoC ObjectFormat = %q (err=%v), want sha256", gotFmt, err)
+		}
+		if _, err := os.Stat(filepath.Join(repoC, "old.txt")); !os.IsNotExist(err) {
+			t.Fatalf("expected old.txt to be gone after init --force, err=%v", err)
+		}
+		gotNew, err := os.ReadFile(filepath.Join(repoC, "new.txt"))
+		if err != nil || string(gotNew) != "fresh secret\n" {
+			t.Fatalf("repoC new.txt = %q err=%v", string(gotNew), err)
+		}
+
+		out, errOut, code := runCLI(t, repoB, "verify", "--full")
+		if code != 0 {
+			t.Fatalf("verify --full failed: %s\n%s", out, errOut)
+		}
+		if strings.Contains(out, "Orphans:") {
+			t.Fatalf("expected zero orphan objects after init --force, got:\n%s", out)
+		}
+	})
+
+	t.Run("init-force-overwrites-non-vault-remote-branch", func(t *testing.T) {
+		tmp := t.TempDir()
+		passFile := filepath.Join(tmp, "vault.pass")
+		if err := os.WriteFile(passFile, []byte("overwrite-plain-remote-pass\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bareRemote := filepath.Join(tmp, "plain-remote.git")
+		if err := gitexec.InitRepo(bareRemote, "sha256", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a plain non-vault commit on bareRemote/main.
+		seedDir := filepath.Join(tmp, "seed")
+		if err := gitexec.InitRepo(seedDir, "sha256", "main", false); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, seedDir, "config", "user.name", "Seed")
+		runGitTest(t, seedDir, "config", "user.email", "seed@example.com")
+		if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("plain repo\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, seedDir, "add", ".")
+		runGitTest(t, seedDir, "commit", "-m", "Plain initial commit")
+		runGitTest(t, seedDir, "push", bareRemote, "HEAD:refs/heads/main")
+
+		repoA := filepath.Join(tmp, "repoA")
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Without --force, init refuses to overwrite the non-vault branch.
+		if _, errOut, code := runCLI(t, repoA, "init", "--password-file", passFile, bareRemote); code == 0 {
+			t.Fatal("expected init without --force on non-vault branch to fail")
+		} else if !strings.Contains(errOut, "--force") {
+			t.Fatalf("expected --force hint, got: %s", errOut)
+		}
+
+		// With --force, init overwrites the branch with a fresh encrypted vault.
+		if _, errOut, code := runCLI(t, repoA, "init", "--force", "--password-file", passFile, bareRemote); code != 0 {
+			t.Fatalf("init --force on plain remote failed: %s", errOut)
+		}
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "secret.txt"), []byte("encrypted now\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", ".")
+		runGitTest(t, repoA, "commit", "-m", "First encrypted commit")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		if out, errOut, code := runCLI(t, repoA, "verify", "--full"); code != 0 {
+			t.Fatalf("verify --full failed: %s\n%s", out, errOut)
+		}
+	})
 }
 
 func TestTransparentWorkflowAndRemoteOpacity(t *testing.T) {

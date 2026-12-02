@@ -19,6 +19,9 @@ import (
 
 const maxPushRetries = 3
 
+// ErrNotVault is returned when a non-empty remote branch does not contain a githidecrypt vault header.
+var ErrNotVault = errors.New("vault: remote branch is not a githidecrypt vault")
+
 // PushSpec describes a single ref update requested by Git.
 type PushSpec struct {
 	Src   string
@@ -174,7 +177,7 @@ func (s *Store) Sync() (*RemoteSnapshot, error) {
 	}
 	headerBlobOID, ok := treeMap[HeaderFile]
 	if !ok {
-		return nil, fmt.Errorf("vault: remote vault branch %q is missing %s", s.VaultBranch, HeaderFile)
+		return nil, fmt.Errorf("%w: branch %q is missing %s", ErrNotVault, s.VaultBranch, HeaderFile)
 	}
 
 	var header *Header
@@ -315,6 +318,53 @@ func (s *Store) FetchObjects(localGitDir string, snap *RemoteSnapshot, ks *crypt
 	}
 
 	return fetchedCount, nil
+}
+
+// ResetVault overwrites the remote vault branch with a fresh orphan encrypted vault
+// initialized with ks, params, and objectFormat.
+func (s *Store) ResetVault(ks *crypto.KeySet, params crypto.Argon2Params, objectFormat string) error {
+	if err := s.EnsureShadow(); err != nil {
+		return err
+	}
+
+	header, err := NewHeader(ks, params)
+	if err != nil {
+		return err
+	}
+	headerBytes, err := header.MarshalJSONBytes()
+	if err != nil {
+		return err
+	}
+
+	state := NewRefState(objectFormat)
+	refsCiphertext, err := EncryptRefs(ks, state)
+	if err != nil {
+		return err
+	}
+
+	files := []gitexec.FastImportFile{
+		{Path: HeaderFile, Data: headerBytes},
+		{Path: RefsFile, Data: refsCiphertext},
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, "", files, nil); err != nil {
+			return err
+		}
+		err = gitexec.ShadowPushForce(s.ShadowDir, s.RemoteURL, s.VaultBranch)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, gitexec.ErrHashAlgorithmMismatch) && attempt == 0 {
+			curFmt, _ := gitexec.ObjectFormat(s.ShadowDir)
+			if rErr := s.recreateShadow(alternateObjectFormat(curFmt)); rErr != nil {
+				return rErr
+			}
+			continue
+		}
+		return err
+	}
+	return nil
 }
 
 // PushRefs encrypts missing local objects for specs and pushes updated refs.enc to the remote vault.

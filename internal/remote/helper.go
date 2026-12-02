@@ -380,7 +380,7 @@ func (h *Helper) defaultResolveKey(snap *vault.RemoteSnapshot) (*crypto.KeySet, 
 			if snap != nil && !snap.Empty {
 				if err := snap.Header.VerifyKey(ks); err != nil {
 					ks.Zero()
-					return nil, nil, err
+					return nil, nil, fmt.Errorf("%w (cached local key does not match remote vault; run 'githidecrypt unlock' or 'githidecrypt init --force' to overwrite the remote vault)", err)
 				}
 			}
 			return ks, rec, nil

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
@@ -18,7 +19,7 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	passwordFile := fs.String("password-file", "", "Read passphrase from file")
 	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file")
 	askPassword := fs.Bool("password", false, "Prompt interactively for passphrase at runtime (can be combined with --key-file)")
-	force := fs.Bool("force", false, "Re-initialize local key even if remote vault already exists")
+	force := fs.Bool("force", false, "Overwrite an existing remote vault (or non-vault branch) with a fresh encrypted vault")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -85,11 +86,22 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 
 	store := vault.NewStore(gitDir, cleanURL, *branch)
 	snap, err := store.Sync()
+	needsReset := false
+	if errors.Is(err, vault.ErrNotVault) {
+		if !*force {
+			return fmt.Errorf("remote %s branch %q already contains non-vault commits (pass --force to overwrite it with a new githidecrypt vault)", cleanURL, *branch)
+		}
+		needsReset = true
+		err = nil
+	}
 	if err != nil {
 		return fmt.Errorf("check remote vault: %w", err)
 	}
-	if !snap.Empty && !*force {
-		return fmt.Errorf("remote %s already contains a githidecrypt vault (use 'githidecrypt unlock' or 'githidecrypt clone', or pass --force)", cleanURL)
+	if !needsReset && !snap.Empty {
+		if !*force {
+			return fmt.Errorf("remote %s already contains a githidecrypt vault (use 'githidecrypt unlock' or 'githidecrypt clone', or pass --force to overwrite the remote vault)", cleanURL)
+		}
+		needsReset = true
 	}
 
 	secret, err := readSecretForCommand(*passwordFile, *keyFile, *askPassword, true, "Enter new githidecrypt passphrase (min 12 chars): ")
@@ -122,13 +134,23 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := crypto.SaveLocalKey(gitDir, *remoteName, rec); err != nil {
-		return err
-	}
 
 	localFmt, fmtErr := gitexec.ObjectFormat(gitDir)
 	if fmtErr != nil || localFmt == "" {
 		localFmt = "sha1"
+	}
+
+	if needsReset {
+		if err := store.ResetVault(ks, params, localFmt); err != nil {
+			return fmt.Errorf("overwrite remote vault: %w", err)
+		}
+	}
+	if err := crypto.SaveLocalKey(gitDir, *remoteName, rec); err != nil {
+		return err
+	}
+
+	if needsReset {
+		_, _ = fmt.Fprintf(stdout, "Overwrote remote vault branch %q with a fresh encrypted vault (old remote history orphaned)\n", *branch)
 	}
 	_, _ = fmt.Fprintf(stdout, "Initialized githidecrypt for remote %q (%s, format: %s)\n", *remoteName, transportURL, localFmt)
 	_, _ = fmt.Fprintf(stdout, "Local key cached at %s\n", crypto.LocalKeyPath(gitDir, *remoteName))
