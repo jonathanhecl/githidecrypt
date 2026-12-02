@@ -1,0 +1,509 @@
+package vault
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/jonathanhecl/githidecrypt/internal/crypto"
+	"github.com/jonathanhecl/githidecrypt/internal/gitexec"
+)
+
+const maxPushRetries = 3
+
+// PushSpec describes a single ref update requested by Git.
+type PushSpec struct {
+	Src   string
+	Dst   string
+	Force bool
+}
+
+// PushOptions controls push validation and execution.
+type PushOptions struct {
+	Force  bool
+	DryRun bool
+}
+
+// PushResult reports the outcome of a single pushed destination ref.
+type PushResult struct {
+	Dst    string
+	OK     bool
+	Reason string
+}
+
+// RemoteSnapshot captures the fetched state of the opaque remote vault branch.
+type RemoteSnapshot struct {
+	Empty  bool
+	TipOID string
+	Header *Header
+	Tree   map[string]string
+}
+
+// VerifyReport summarizes a full vault integrity check.
+type VerifyReport struct {
+	ObjectFormat string
+	Head         string
+	RefCount     int
+	ObjectCount  int
+}
+
+// Store manages reading and writing encrypted Git objects against a remote opaque vault
+// via a local bare shadow repository.
+type Store struct {
+	RemoteURL   string
+	VaultBranch string
+	ShadowDir   string
+}
+
+// ShadowDirForLocal returns the deterministic shadow repo path inside a local .git directory.
+func ShadowDirForLocal(localGitDir, remoteURL string) string {
+	sum := sha256.Sum256([]byte(remoteURL))
+	return filepath.Join(localGitDir, "githidecrypt", "shadow", hex.EncodeToString(sum[:8])+".git")
+}
+
+// NewStore builds a Store backed by a shadow directory inside localGitDir.
+func NewStore(localGitDir, remoteURL, vaultBranch string) *Store {
+	if vaultBranch == "" {
+		vaultBranch = DefaultVaultBranch
+	}
+	return &Store{
+		RemoteURL:   remoteURL,
+		VaultBranch: vaultBranch,
+		ShadowDir:   ShadowDirForLocal(localGitDir, remoteURL),
+	}
+}
+
+// EnsureShadow initializes the bare shadow repository if it does not yet exist.
+func (s *Store) EnsureShadow() error {
+	headFile := filepath.Join(s.ShadowDir, "HEAD")
+	if _, err := os.Stat(headFile); err == nil {
+		return nil
+	}
+	return gitexec.InitRepo(s.ShadowDir, "sha1", s.VaultBranch, true)
+}
+
+// Sync fetches the remote vault branch into ShadowDir and parses vault.json + tree index.
+func (s *Store) Sync() (*RemoteSnapshot, error) {
+	if err := s.EnsureShadow(); err != nil {
+		return nil, err
+	}
+	tip, exists, err := gitexec.ShadowFetch(s.ShadowDir, s.RemoteURL, s.VaultBranch)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return &RemoteSnapshot{Empty: true}, nil
+	}
+
+	treeMap, err := gitexec.LsTreeRecursive(s.ShadowDir, tip)
+	if err != nil {
+		return nil, err
+	}
+	headerBlobOID, ok := treeMap[HeaderFile]
+	if !ok {
+		return nil, fmt.Errorf("vault: remote vault branch %q is missing %s", s.VaultBranch, HeaderFile)
+	}
+
+	var header *Header
+	if err := gitexec.CatFileBatch(s.ShadowDir, []string{headerBlobOID}, func(obj gitexec.RawObject) error {
+		var parseErr error
+		header, parseErr = ParseHeader(obj.Content)
+		return parseErr
+	}); err != nil {
+		return nil, err
+	}
+
+	return &RemoteSnapshot{
+		Empty:  false,
+		TipOID: tip,
+		Header: header,
+		Tree:   treeMap,
+	}, nil
+}
+
+// LoadState verifies ks against snap.Header and decrypts refs.enc.
+func (s *Store) LoadState(snap *RemoteSnapshot, ks *crypto.KeySet) (*RefState, error) {
+	if snap == nil || snap.Empty {
+		return nil, errors.New("vault: remote vault is empty")
+	}
+	if err := snap.Header.VerifyKey(ks); err != nil {
+		return nil, err
+	}
+	refsBlobOID, ok := snap.Tree[RefsFile]
+	if !ok {
+		return NewRefState("sha1"), nil
+	}
+
+	var state *RefState
+	if err := gitexec.CatFileBatch(s.ShadowDir, []string{refsBlobOID}, func(obj gitexec.RawObject) error {
+		var decErr error
+		state, decErr = DecryptRefs(ks, obj.Content)
+		return decErr
+	}); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+// FetchObjects downloads and decrypts wantOIDs and all missing reachable objects into localGitDir.
+func (s *Store) FetchObjects(localGitDir string, snap *RemoteSnapshot, ks *crypto.KeySet, objectFormat string, wantOIDs []string) (int, error) {
+	if snap == nil || snap.Empty {
+		return 0, errors.New("vault: cannot fetch from empty remote vault")
+	}
+	hashLenBytes, err := gitexec.HashSizeBytes(objectFormat)
+	if err != nil {
+		return 0, err
+	}
+
+	seen := make(map[string]struct{}, len(wantOIDs))
+	frontier := make([]string, 0, len(wantOIDs))
+	for _, oid := range wantOIDs {
+		oid = strings.ToLower(strings.TrimSpace(oid))
+		if oid == "" {
+			continue
+		}
+		if _, ok := seen[oid]; !ok {
+			seen[oid] = struct{}{}
+			frontier = append(frontier, oid)
+		}
+	}
+
+	fetchedCount := 0
+	for len(frontier) > 0 {
+		existsMap, err := gitexec.BatchCheckExists(localGitDir, frontier)
+		if err != nil {
+			return fetchedCount, err
+		}
+
+		var missingOIDs []string
+		var shadowBlobOIDs []string
+		shadowToExpected := make(map[string]string)
+
+		for _, oid := range frontier {
+			if existsMap[oid] {
+				continue
+			}
+			opaqueID := OpaqueObjectID(ks, oid)
+			objPath := ObjectPath(opaqueID)
+			blobOID, ok := snap.Tree[objPath]
+			if !ok {
+				return fetchedCount, fmt.Errorf("vault: missing encrypted object %s for %s", objPath, oid)
+			}
+			missingOIDs = append(missingOIDs, oid)
+			if _, dup := shadowToExpected[blobOID]; !dup {
+				shadowToExpected[blobOID] = oid
+				shadowBlobOIDs = append(shadowBlobOIDs, blobOID)
+			}
+		}
+
+		if len(shadowBlobOIDs) == 0 {
+			break
+		}
+
+		var nextFrontier []string
+		idx := 0
+		if err := gitexec.CatFileBatch(s.ShadowDir, shadowBlobOIDs, func(blob gitexec.RawObject) error {
+			expectedOID := shadowToExpected[blob.OID]
+			if expectedOID == "" && idx < len(missingOIDs) {
+				expectedOID = missingOIDs[idx]
+			}
+			idx++
+
+			rawObj, err := DecryptObject(ks, expectedOID, blob.Content)
+			if err != nil {
+				return err
+			}
+			writtenOID, err := gitexec.HashObjectWrite(localGitDir, rawObj.Type, rawObj.Content)
+			if err != nil {
+				return err
+			}
+			if !strings.EqualFold(writtenOID, expectedOID) {
+				return fmt.Errorf("vault: object hash mismatch after decryption: got %s, want %s", writtenOID, expectedOID)
+			}
+			fetchedCount++
+
+			deps, err := gitexec.ParseObjectDependencies(rawObj.Type, rawObj.Content, hashLenBytes)
+			if err != nil {
+				return err
+			}
+			for _, dep := range deps {
+				dep = strings.ToLower(dep)
+				if _, ok := seen[dep]; !ok {
+					seen[dep] = struct{}{}
+					nextFrontier = append(nextFrontier, dep)
+				}
+			}
+			return nil
+		}); err != nil {
+			return fetchedCount, err
+		}
+
+		frontier = nextFrontier
+	}
+
+	return fetchedCount, nil
+}
+
+// PushRefs encrypts missing local objects for specs and pushes updated refs.enc to the remote vault.
+func (s *Store) PushRefs(localGitDir string, ks *crypto.KeySet, localKeyRec *crypto.LocalKeyRecord, specs []PushSpec) ([]PushResult, error) {
+	return s.PushRefsWithOptions(localGitDir, ks, localKeyRec, specs, PushOptions{})
+}
+
+// PushRefsWithOptions executes PushRefs with force and dry-run controls.
+func (s *Store) PushRefsWithOptions(localGitDir string, ks *crypto.KeySet, localKeyRec *crypto.LocalKeyRecord, specs []PushSpec, opts PushOptions) ([]PushResult, error) {
+	localFmt, err := gitexec.ObjectFormat(localGitDir)
+	if err != nil {
+		return nil, err
+	}
+
+	type resolvedSpec struct {
+		PushSpec
+		srcOID string
+		del    bool
+	}
+
+	resolved := make([]resolvedSpec, len(specs))
+	for i, sp := range specs {
+		resolved[i].PushSpec = sp
+		if strings.TrimSpace(sp.Src) == "" {
+			resolved[i].del = true
+			continue
+		}
+		oid, err := gitexec.RevParse(localGitDir, sp.Src)
+		if err != nil {
+			return nil, fmt.Errorf("vault: resolve %q: %w", sp.Src, err)
+		}
+		resolved[i].srcOID = oid
+	}
+
+	localSymHead, _ := gitexec.SymbolicRef(localGitDir, "HEAD")
+
+	for attempt := 0; attempt < maxPushRetries; attempt++ {
+		snap, err := s.Sync()
+		if err != nil {
+			return nil, err
+		}
+
+		var state *RefState
+		var header *Header
+		if snap.Empty {
+			if localKeyRec == nil {
+				return nil, errors.New("vault: local key record required to initialize empty remote vault")
+			}
+			header, err = NewHeader(ks, localKeyRec.KDFParams)
+			if err != nil {
+				return nil, err
+			}
+			state = NewRefState(localFmt)
+		} else {
+			state, err = s.LoadState(snap, ks)
+			if err != nil {
+				return nil, err
+			}
+			if state.ObjectFormat != localFmt {
+				return nil, fmt.Errorf("vault: object format mismatch (local=%s remote=%s)", localFmt, state.ObjectFormat)
+			}
+		}
+
+		prevRemoteOIDs := make([]string, 0, len(state.Refs))
+		for _, oid := range state.Refs {
+			prevRemoteOIDs = append(prevRemoteOIDs, oid)
+		}
+
+		results := make([]PushResult, len(resolved))
+		var includes []string
+		refsChanged := false
+
+		for i, sp := range resolved {
+			oldOID, exists := state.Refs[sp.Dst]
+			if sp.del {
+				if exists {
+					delete(state.Refs, sp.Dst)
+					refsChanged = true
+					if state.Head == sp.Dst {
+						state.Head = ""
+					}
+				}
+				results[i] = PushResult{Dst: sp.Dst, OK: true}
+				continue
+			}
+
+			if exists && oldOID == sp.srcOID {
+				results[i] = PushResult{Dst: sp.Dst, OK: true}
+				continue
+			}
+
+			if exists && !sp.Force && !opts.Force {
+				if !gitexec.ObjectExists(localGitDir, oldOID) {
+					results[i] = PushResult{Dst: sp.Dst, OK: false, Reason: "fetch first"}
+					continue
+				}
+				isAnc, err := gitexec.MergeBaseIsAncestor(localGitDir, oldOID, sp.srcOID)
+				if err != nil {
+					return nil, err
+				}
+				if !isAnc {
+					results[i] = PushResult{Dst: sp.Dst, OK: false, Reason: "non-fast-forward"}
+					continue
+				}
+			}
+
+			state.Refs[sp.Dst] = sp.srcOID
+			includes = append(includes, sp.srcOID)
+			refsChanged = true
+			results[i] = PushResult{Dst: sp.Dst, OK: true}
+		}
+
+		if state.Head == "" || state.Refs[state.Head] == "" {
+			state.Head = pickHeadRef(localSymHead, state.Refs)
+		}
+
+		if opts.DryRun {
+			return results, nil
+		}
+
+		if len(includes) == 0 && !refsChanged && !snap.Empty {
+			return results, nil
+		}
+
+		// Collect reachable objects, excluding previous remote ref OIDs known locally so push is incremental.
+		candidateOIDs, err := gitexec.ListReachableObjects(localGitDir, includes, prevRemoteOIDs)
+		if err != nil {
+			return nil, err
+		}
+
+		var toUpload []string
+		for _, oid := range candidateOIDs {
+			opaqueID := OpaqueObjectID(ks, oid)
+			if snap.Tree != nil {
+				if _, exists := snap.Tree[ObjectPath(opaqueID)]; exists {
+					continue
+				}
+			}
+			toUpload = append(toUpload, oid)
+		}
+
+		if !snap.Empty && !refsChanged && len(toUpload) == 0 {
+			return results, nil
+		}
+
+		files := make([]gitexec.FastImportFile, 0, len(toUpload)+2)
+		if snap.Empty {
+			headerBytes, err := header.MarshalJSONBytes()
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, gitexec.FastImportFile{Path: HeaderFile, Data: headerBytes})
+		}
+
+		if len(toUpload) > 0 {
+			if err := gitexec.CatFileBatch(localGitDir, toUpload, func(obj gitexec.RawObject) error {
+				_, objPath, ciphertext, err := EncryptObject(ks, obj)
+				if err != nil {
+					return err
+				}
+				files = append(files, gitexec.FastImportFile{Path: objPath, Data: ciphertext})
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+
+		refsCiphertext, err := EncryptRefs(ks, state)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, gitexec.FastImportFile{Path: RefsFile, Data: refsCiphertext})
+
+		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, snap.TipOID, files, nil); err != nil {
+			return nil, err
+		}
+
+		err = gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch)
+		if err == nil {
+			return results, nil
+		}
+		if errors.Is(err, gitexec.ErrNonFastForward) && attempt < maxPushRetries-1 {
+			continue
+		}
+		return nil, err
+	}
+
+	return nil, errors.New("vault: exceeded concurrent push retries")
+}
+
+// VerifyAll verifies vault.json, decrypts refs.enc, and decrypts/validates every object in objects/.
+func (s *Store) VerifyAll(snap *RemoteSnapshot, ks *crypto.KeySet) (*VerifyReport, error) {
+	state, err := s.LoadState(snap, ks)
+	if err != nil {
+		return nil, err
+	}
+
+	type objItem struct {
+		path     string
+		opaqueID string
+		blobOID  string
+	}
+	var items []objItem
+	for path, blobOID := range snap.Tree {
+		opaqueID, ok := ParseOpaqueIDFromPath(path)
+		if !ok {
+			continue
+		}
+		items = append(items, objItem{path: path, opaqueID: opaqueID, blobOID: blobOID})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].path < items[j].path })
+
+	if len(items) > 0 {
+		blobOIDs := make([]string, len(items))
+		for i, it := range items {
+			blobOIDs[i] = it.blobOID
+		}
+		idx := 0
+		if err := gitexec.CatFileBatch(s.ShadowDir, blobOIDs, func(blob gitexec.RawObject) error {
+			it := items[idx]
+			idx++
+			if _, err := decryptObjectByOpaqueID(ks, it.opaqueID, blob.Content); err != nil {
+				return fmt.Errorf("vault: integrity check failed at %s: %w", it.path, err)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	return &VerifyReport{
+		ObjectFormat: state.ObjectFormat,
+		Head:         state.Head,
+		RefCount:     len(state.Refs),
+		ObjectCount:  len(items),
+	}, nil
+}
+
+func pickHeadRef(localSymHead string, refs map[string]string) string {
+	if localSymHead != "" && refs[localSymHead] != "" {
+		return localSymHead
+	}
+	if refs["refs/heads/main"] != "" {
+		return "refs/heads/main"
+	}
+	if refs["refs/heads/master"] != "" {
+		return "refs/heads/master"
+	}
+	var branches []string
+	for name := range refs {
+		if strings.HasPrefix(name, "refs/heads/") {
+			branches = append(branches, name)
+		}
+	}
+	sort.Strings(branches)
+	if len(branches) > 0 {
+		return branches[0]
+	}
+	return ""
+}

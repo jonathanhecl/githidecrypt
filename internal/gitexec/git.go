@@ -1,0 +1,506 @@
+package gitexec
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+var (
+	// ErrNonFastForward is returned when pushing to a remote vault branch rejected due to concurrent updates.
+	ErrNonFastForward = errors.New("gitexec: non-fast-forward push rejected")
+	// ErrNotFound is returned when a requested git config key or ref does not exist.
+	ErrNotFound = errors.New("gitexec: not found")
+)
+
+// RawObject represents an uncompressed Git object payload without the object header.
+type RawObject struct {
+	OID     string
+	Type    string
+	Content []byte
+}
+
+// FastImportFile represents a single file written into a shadow repository commit.
+type FastImportFile struct {
+	Path string
+	Data []byte
+}
+
+var gitContextEnvKeys = map[string]bool{
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+	"GIT_COMMON_DIR":                   true,
+	"GIT_QUARANTINE_PATH":              true,
+	"GIT_PREFIX":                       true,
+}
+
+// SanitizedEnv returns os.Environ() with Git repository context variables stripped
+// so subprocesses targeting another repository (like the shadow bare repo) cannot be polluted.
+func SanitizedEnv(extra ...string) []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+len(extra)+1)
+	for _, entry := range env {
+		key, _, found := strings.Cut(entry, "=")
+		if found && gitContextEnvKeys[key] {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "GIT_TERMINAL_PROMPT=0")
+	out = append(out, extra...)
+	return out
+}
+
+func runGit(dir, gitDir string, stdin io.Reader, args ...string) ([]byte, error) {
+	fullArgs := make([]string, 0, len(args)+2)
+	if gitDir != "" {
+		fullArgs = append(fullArgs, "--git-dir="+gitDir)
+	}
+	fullArgs = append(fullArgs, args...)
+
+	cmd := exec.Command("git", fullArgs...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = SanitizedEnv()
+	cmd.Stdin = stdin
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+	}
+	return stdout.Bytes(), nil
+}
+
+// GitDir resolves the absolute .git directory for dir.
+func GitDir(dir string) (string, error) {
+	out, err := runGit(dir, "", nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// ObjectFormat returns "sha1" or "sha256" for gitDir.
+func ObjectFormat(gitDir string) (string, error) {
+	out, err := runGit("", gitDir, nil, "rev-parse", "--show-object-format")
+	if err != nil {
+		return "", err
+	}
+	fmtStr := strings.TrimSpace(string(out))
+	if fmtStr == "" {
+		return "sha1", nil
+	}
+	return fmtStr, nil
+}
+
+// InitRepo initializes a new Git repository at dir.
+func InitRepo(dir, objectFormat, initialBranch string, bare bool) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("gitexec: mkdir %s: %w", dir, err)
+	}
+	args := []string{"init"}
+	if bare {
+		args = append(args, "--bare")
+	}
+	if objectFormat != "" {
+		args = append(args, "--object-format="+objectFormat)
+	}
+	if initialBranch != "" {
+		args = append(args, "--initial-branch="+initialBranch)
+	}
+	_, err := runGit(dir, "", nil, args...)
+	return err
+}
+
+// RevParse resolves a revision or ref name in gitDir to a full object ID.
+func RevParse(gitDir, rev string) (string, error) {
+	out, err := runGit("", gitDir, nil, "rev-parse", "--verify", "--quiet", rev)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", ErrNotFound, rev)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// SymbolicRef reads the target of a symbolic ref (such as HEAD) in gitDir.
+func SymbolicRef(gitDir, name string) (string, error) {
+	out, err := runGit("", gitDir, nil, "symbolic-ref", "--quiet", name)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", ErrNotFound, name)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// ConfigGet reads a repository-local Git config key.
+func ConfigGet(gitDir, key string) (string, error) {
+	out, err := runGit("", gitDir, nil, "config", "--get", key)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", ErrNotFound, key)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// ConfigSet sets a repository-local Git config key.
+func ConfigSet(gitDir, key, val string) error {
+	_, err := runGit("", gitDir, nil, "config", key, val)
+	return err
+}
+
+// RemoteGetURL reads remote.<name>.url from gitDir.
+func RemoteGetURL(gitDir, name string) (string, error) {
+	return ConfigGet(gitDir, "remote."+name+".url")
+}
+
+// RemoteSetURL creates or updates remote.<name>.url in gitDir.
+func RemoteSetURL(gitDir, name, url string) error {
+	if _, err := RemoteGetURL(gitDir, name); err == nil {
+		_, err = runGit("", gitDir, nil, "remote", "set-url", name, url)
+		return err
+	}
+	_, err := runGit("", gitDir, nil, "remote", "add", name, url)
+	return err
+}
+
+// MergeBaseIsAncestor returns true if ancestor is an ancestor of descendant in gitDir.
+func MergeBaseIsAncestor(gitDir, ancestor, descendant string) (bool, error) {
+	cmd := exec.Command("git", "--git-dir="+gitDir, "merge-base", "--is-ancestor", ancestor, descendant)
+	cmd.Env = SanitizedEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, fmt.Errorf("git merge-base --is-ancestor: %s", strings.TrimSpace(stderr.String()))
+}
+
+// ObjectExists checks whether oid exists in gitDir.
+func ObjectExists(gitDir, oid string) bool {
+	res, err := BatchCheckExists(gitDir, []string{oid})
+	if err != nil {
+		return false
+	}
+	return res[oid]
+}
+
+// BatchCheckExists checks existence of oids in a single git cat-file --batch-check call.
+func BatchCheckExists(gitDir string, oids []string) (map[string]bool, error) {
+	res := make(map[string]bool, len(oids))
+	if len(oids) == 0 {
+		return res, nil
+	}
+	var in bytes.Buffer
+	for _, oid := range oids {
+		in.WriteString(oid)
+		in.WriteByte('\n')
+	}
+	out, err := runGit("", gitDir, &in, "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return nil, err
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasSuffix(line, " missing") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			res[fields[0]] = true
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// ListReachableObjects enumerates all Git objects reachable from includes while excluding
+// anything reachable from excludes that already exists in gitDir.
+func ListReachableObjects(gitDir string, includes, excludes []string) ([]string, error) {
+	if len(includes) == 0 {
+		return nil, nil
+	}
+
+	seen := make(map[string]struct{})
+	var ordered []string
+	addOID := func(oid string) {
+		if oid == "" {
+			return
+		}
+		if _, ok := seen[oid]; ok {
+			return
+		}
+		seen[oid] = struct{}{}
+		ordered = append(ordered, oid)
+	}
+
+	existingExcludes, err := BatchCheckExists(gitDir, excludes)
+	if err != nil {
+		return nil, err
+	}
+
+	args := make([]string, 0, 2+len(includes)+len(excludes))
+	args = append(args, "rev-list", "--objects")
+	args = append(args, includes...)
+	for _, ex := range excludes {
+		if existingExcludes[ex] {
+			args = append(args, "^"+ex)
+		}
+	}
+
+	out, err := runGit("", gitDir, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		oid := line
+		if sp := strings.IndexAny(line, " \t"); sp >= 0 {
+			oid = line[:sp]
+		}
+		addOID(oid)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, inc := range includes {
+		addOID(inc)
+	}
+	return ordered, nil
+}
+
+// CatFileBatch streams oids through a single git cat-file --batch process and invokes fn
+// for each object in order.
+func CatFileBatch(gitDir string, oids []string, fn func(RawObject) error) error {
+	if len(oids) == 0 {
+		return nil
+	}
+
+	cmd := exec.Command("git", "--git-dir="+gitDir, "cat-file", "--batch")
+	cmd.Env = SanitizedEnv()
+
+	var in bytes.Buffer
+	for _, oid := range oids {
+		in.WriteString(oid)
+		in.WriteByte('\n')
+	}
+	cmd.Stdin = &in
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("git cat-file --batch pipe: %w", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("git cat-file --batch start: %w", err)
+	}
+
+	br := bufio.NewReaderSize(stdout, 64*1024)
+	var callbackErr error
+	for _, requested := range oids {
+		headerLine, err := br.ReadString('\n')
+		if err != nil {
+			callbackErr = fmt.Errorf("git cat-file --batch read header for %s: %w", requested, err)
+			break
+		}
+		headerLine = strings.TrimSuffix(headerLine, "\n")
+		headerLine = strings.TrimSuffix(headerLine, "\r")
+
+		if strings.HasSuffix(headerLine, " missing") {
+			callbackErr = fmt.Errorf("git cat-file --batch: object %s missing", requested)
+			break
+		}
+
+		parts := strings.Split(headerLine, " ")
+		if len(parts) != 3 {
+			callbackErr = fmt.Errorf("git cat-file --batch: malformed header %q", headerLine)
+			break
+		}
+		size, err := strconv.Atoi(parts[2])
+		if err != nil || size < 0 {
+			callbackErr = fmt.Errorf("git cat-file --batch: invalid size in %q", headerLine)
+			break
+		}
+
+		body := make([]byte, size)
+		if _, err := io.ReadFull(br, body); err != nil {
+			callbackErr = fmt.Errorf("git cat-file --batch read body for %s: %w", parts[0], err)
+			break
+		}
+		if lf, err := br.ReadByte(); err != nil || lf != '\n' {
+			callbackErr = fmt.Errorf("git cat-file --batch expected newline after %s", parts[0])
+			break
+		}
+
+		if err := fn(RawObject{
+			OID:     parts[0],
+			Type:    parts[1],
+			Content: body,
+		}); err != nil {
+			callbackErr = err
+			break
+		}
+	}
+
+	if callbackErr != nil {
+		_ = stdout.Close()
+		_ = cmd.Wait()
+		return callbackErr
+	}
+
+	if err := cmd.Wait(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("git cat-file --batch: %s", msg)
+	}
+	return nil
+}
+
+// HashObjectWrite writes an uncompressed object of objType into gitDir and returns its OID.
+func HashObjectWrite(gitDir, objType string, content []byte) (string, error) {
+	out, err := runGit("", gitDir, bytes.NewReader(content), "hash-object", "-w", "-t", objType, "--stdin")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// LsTreeRecursive lists all blob entries under treeish in gitDir as map[path]blobOID.
+func LsTreeRecursive(gitDir, treeish string) (map[string]string, error) {
+	out, err := runGit("", gitDir, nil, "ls-tree", "-r", "-z", treeish)
+	if err != nil {
+		return nil, err
+	}
+	entries := make(map[string]string)
+	for _, rec := range bytes.Split(out, []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		tabIdx := bytes.IndexByte(rec, '\t')
+		if tabIdx < 0 {
+			return nil, fmt.Errorf("gitexec: malformed ls-tree record %q", string(rec))
+		}
+		meta := strings.Fields(string(rec[:tabIdx]))
+		if len(meta) < 3 {
+			return nil, fmt.Errorf("gitexec: malformed ls-tree metadata %q", string(rec[:tabIdx]))
+		}
+		path := string(rec[tabIdx+1:])
+		entries[path] = meta[2]
+	}
+	return entries, nil
+}
+
+// ShadowFetch fetches the opaque vault branch from remoteURL into shadowDir.
+// If the remote repository is empty or does not yet have branch, exists=false and err=nil.
+func ShadowFetch(shadowDir, remoteURL, branch string) (tipOID string, exists bool, err error) {
+	refspec := fmt.Sprintf("refs/heads/%s:refs/remotes/vault/%s", branch, branch)
+	cmd := exec.Command("git", "--git-dir="+shadowDir, "fetch", "--no-tags", "--force", remoteURL, refspec)
+	cmd.Env = SanitizedEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "couldn't find remote ref") ||
+			strings.Contains(lower, "remote repository is empty") ||
+			strings.Contains(lower, "no such ref was fetched") {
+			return "", false, nil
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", false, fmt.Errorf("git fetch %s: %s", remoteURL, msg)
+	}
+
+	tip, err := RevParse(shadowDir, "refs/remotes/vault/"+branch)
+	if err != nil {
+		return "", false, nil
+	}
+	// Align local shadow branch with remote vault tip before building new commits.
+	if _, err := runGit("", shadowDir, nil, "update-ref", "refs/heads/"+branch, tip); err != nil {
+		return "", false, err
+	}
+	return tip, true, nil
+}
+
+// ShadowPush pushes the shadow branch to remoteURL (fast-forward only).
+func ShadowPush(shadowDir, remoteURL, branch string) error {
+	refspec := fmt.Sprintf("refs/heads/%s:refs/heads/%s", branch, branch)
+	cmd := exec.Command("git", "--git-dir="+shadowDir, "push", remoteURL, refspec)
+	cmd.Env = SanitizedEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "non-fast-forward") ||
+			strings.Contains(lower, "fetch first") ||
+			strings.Contains(lower, "[rejected]") {
+			return fmt.Errorf("%w: %s", ErrNonFastForward, msg)
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("git push %s: %s", remoteURL, msg)
+	}
+	return nil
+}
+
+// FastImportCommit writes files and deletions as a neutral commit onto refs/heads/<branch>
+// in shadowDir and returns the resulting commit OID.
+func FastImportCommit(shadowDir, branch, parentOID string, files []FastImportFile, deletions []string) (string, error) {
+	var stream bytes.Buffer
+	fmt.Fprintf(&stream, "commit refs/heads/%s\n", branch)
+	stream.WriteString("author githidecrypt <noreply@githidecrypt.local> 0 +0000\n")
+	stream.WriteString("committer githidecrypt <noreply@githidecrypt.local> 0 +0000\n")
+	stream.WriteString("data 4\nsync\n")
+	if parentOID != "" {
+		fmt.Fprintf(&stream, "from %s\n", parentOID)
+	}
+	for _, del := range deletions {
+		fmt.Fprintf(&stream, "D %s\n", filepath.ToSlash(del))
+	}
+	for _, f := range files {
+		fmt.Fprintf(&stream, "M 100644 inline %s\n", filepath.ToSlash(f.Path))
+		fmt.Fprintf(&stream, "data %d\n", len(f.Data))
+		stream.Write(f.Data)
+		stream.WriteByte('\n')
+	}
+	stream.WriteString("done\n")
+
+	if _, err := runGit("", shadowDir, &stream, "fast-import", "--force", "--quiet"); err != nil {
+		return "", err
+	}
+	return RevParse(shadowDir, "refs/heads/"+branch)
+}
