@@ -101,13 +101,33 @@ func NewStore(localGitDir, remoteURL, vaultBranch string) *Store {
 	}
 }
 
-// EnsureShadow initializes the bare shadow repository if it does not yet exist.
+// EnsureShadow initializes the bare shadow repository using the remote's object format (sha1/sha256).
+// If an empty shadow repository already exists with a mismatched format, it is recreated cleanly.
 func (s *Store) EnsureShadow() error {
 	headFile := filepath.Join(s.ShadowDir, "HEAD")
 	if _, err := os.Stat(headFile); err == nil {
+		if _, revErr := gitexec.RevParse(s.ShadowDir, "refs/heads/"+s.VaultBranch); revErr == nil {
+			return nil
+		}
+		if s.RemoteURL != "" {
+			if remoteFmt, detErr := gitexec.RemoteObjectFormat(s.RemoteURL); detErr == nil && remoteFmt != "" {
+				shadowFmt, fmtErr := gitexec.ObjectFormat(s.ShadowDir)
+				if fmtErr != nil || shadowFmt != remoteFmt {
+					_ = os.RemoveAll(s.ShadowDir)
+					return gitexec.InitRepo(s.ShadowDir, remoteFmt, s.VaultBranch, true)
+				}
+			}
+		}
 		return nil
 	}
-	return gitexec.InitRepo(s.ShadowDir, "sha1", s.VaultBranch, true)
+
+	remoteFmt := "sha1"
+	if s.RemoteURL != "" {
+		if detected, err := gitexec.RemoteObjectFormat(s.RemoteURL); err == nil && detected != "" {
+			remoteFmt = detected
+		}
+	}
+	return gitexec.InitRepo(s.ShadowDir, remoteFmt, s.VaultBranch, true)
 }
 
 // Sync fetches the remote vault branch into ShadowDir and parses vault.json + tree index.
@@ -116,6 +136,13 @@ func (s *Store) Sync() (*RemoteSnapshot, error) {
 		return nil, err
 	}
 	tip, exists, err := gitexec.ShadowFetch(s.ShadowDir, s.RemoteURL, s.VaultBranch)
+	if errors.Is(err, gitexec.ErrHashAlgorithmMismatch) {
+		_ = os.RemoveAll(s.ShadowDir)
+		if err := s.EnsureShadow(); err != nil {
+			return nil, err
+		}
+		tip, exists, err = gitexec.ShadowFetch(s.ShadowDir, s.RemoteURL, s.VaultBranch)
+	}
 	if err != nil {
 		return nil, err
 	}

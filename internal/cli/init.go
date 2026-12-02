@@ -14,6 +14,7 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("init", stderr)
 	remoteName := fs.String("remote", "origin", "Git remote name to configure")
 	branch := fs.String("branch", vault.DefaultVaultBranch, "Opaque remote vault branch name")
+	objectFormat := fs.String("object-format", "", "Git object hash algorithm for a new local repository (sha1 or sha256; auto-detected from remote if omitted)")
 	passwordFile := fs.String("password-file", "", "Read passphrase from file")
 	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file")
 	askPassword := fs.Bool("password", false, "Prompt interactively for passphrase at runtime (can be combined with --key-file)")
@@ -22,6 +23,10 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	objFmt, err := gitexec.NormalizeObjectFormat(*objectFormat)
+	if err != nil {
+		return err
+	}
 	if err := validateSecretFlags(*passwordFile, *keyFile, "", *askPassword); err != nil {
 		return err
 	}
@@ -29,29 +34,45 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 		return unexpectedArgsError(*askPassword, "usage: githidecrypt init [options] [remote-url]")
 	}
 
+	var cleanURL string
 	gitDir, err := gitexec.GitDir(".")
-	if err != nil {
-		if initErr := gitexec.InitRepo(".", "", "main", false); initErr != nil {
+	if err == nil {
+		existingFmt, fmtErr := gitexec.ObjectFormat(gitDir)
+		if objFmt != "" && fmtErr == nil && existingFmt != "" && objFmt != existingFmt {
+			return fmt.Errorf("existing local Git repository uses object format %q, which does not match --object-format=%s", existingFmt, objFmt)
+		}
+		if fs.NArg() >= 1 {
+			cleanURL = remote.NormalizeRemoteURL(fs.Arg(0))
+		} else {
+			existingURL, err := gitexec.RemoteGetURL(gitDir, *remoteName)
+			if err != nil {
+				return fmt.Errorf("no remote URL given and remote %q is not configured", *remoteName)
+			}
+			cleanURL = remote.NormalizeRemoteURL(existingURL)
+		}
+		if cleanURL == "" {
+			return fmt.Errorf("remote URL must not be empty")
+		}
+	} else {
+		if fs.NArg() < 1 {
+			return fmt.Errorf("no remote URL given and current directory is not a git repository")
+		}
+		cleanURL = remote.NormalizeRemoteURL(fs.Arg(0))
+		if cleanURL == "" {
+			return fmt.Errorf("remote URL must not be empty")
+		}
+		if objFmt == "" {
+			if detected, detErr := gitexec.RemoteObjectFormat(cleanURL); detErr == nil && detected != "" {
+				objFmt = detected
+			}
+		}
+		if initErr := gitexec.InitRepo(".", objFmt, "main", false); initErr != nil {
 			return fmt.Errorf("initialize git repository: %w", initErr)
 		}
 		gitDir, err = gitexec.GitDir(".")
 		if err != nil {
 			return err
 		}
-	}
-
-	var cleanURL string
-	if fs.NArg() >= 1 {
-		cleanURL = remote.NormalizeRemoteURL(fs.Arg(0))
-	} else {
-		existingURL, err := gitexec.RemoteGetURL(gitDir, *remoteName)
-		if err != nil {
-			return fmt.Errorf("no remote URL given and remote %q is not configured", *remoteName)
-		}
-		cleanURL = remote.NormalizeRemoteURL(existingURL)
-	}
-	if cleanURL == "" {
-		return fmt.Errorf("remote URL must not be empty")
 	}
 
 	transportURL := formatHelperTransportURL(cleanURL)
@@ -105,7 +126,11 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	_, _ = fmt.Fprintf(stdout, "Initialized githidecrypt for remote %q (%s)\n", *remoteName, transportURL)
+	localFmt, fmtErr := gitexec.ObjectFormat(gitDir)
+	if fmtErr != nil || localFmt == "" {
+		localFmt = "sha1"
+	}
+	_, _ = fmt.Fprintf(stdout, "Initialized githidecrypt for remote %q (%s, format: %s)\n", *remoteName, transportURL, localFmt)
 	_, _ = fmt.Fprintf(stdout, "Local key cached at %s\n", crypto.LocalKeyPath(gitDir, *remoteName))
 	_, _ = fmt.Fprintf(stdout, "Use normal Git commands: git add . && git commit -m \"...\" && git push -u %s main\n", *remoteName)
 	return nil

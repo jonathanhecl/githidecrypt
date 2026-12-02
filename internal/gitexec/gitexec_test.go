@@ -255,3 +255,107 @@ func TestGitPlumbingIntegration(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeObjectFormat(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{in: "", want: ""},
+		{in: "sha1", want: "sha1"},
+		{in: " SHA256 ", want: "sha256"},
+		{in: "md5", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeObjectFormat(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("NormalizeObjectFormat(%q) expected error", tc.in)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("NormalizeObjectFormat(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("NormalizeObjectFormat(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRemoteObjectFormat(t *testing.T) {
+	for _, wantFmt := range []string{"sha1", "sha256"} {
+		t.Run("empty-and-populated-"+wantFmt, func(t *testing.T) {
+			tmp := t.TempDir()
+			bareRemote := filepath.Join(tmp, "remote.git")
+			if err := InitRepo(bareRemote, wantFmt, "main", true); err != nil {
+				t.Fatal(err)
+			}
+
+			// Local directory fast-path (empty).
+			got, err := RemoteObjectFormat(bareRemote)
+			if err != nil {
+				t.Fatalf("RemoteObjectFormat(%s): %v", bareRemote, err)
+			}
+			if got != wantFmt {
+				t.Fatalf("local dir format = %q, want %q", got, wantFmt)
+			}
+
+			// file:// URL (empty remote -> protocol v2 packet trace).
+			fileURL := "file://" + filepath.ToSlash(bareRemote)
+			got, err = RemoteObjectFormat(fileURL)
+			if err != nil {
+				t.Fatalf("RemoteObjectFormat(%s) empty: %v", fileURL, err)
+			}
+			if got != wantFmt {
+				t.Fatalf("file:// empty format = %q, want %q", got, wantFmt)
+			}
+
+			// Populate remote and verify ref OID detection over file:// URL.
+			shadow := filepath.Join(tmp, "shadow.git")
+			if err := InitRepo(shadow, wantFmt, "main", true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := FastImportCommit(shadow, "main", "", []FastImportFile{
+				{Path: "vault.json", Data: []byte(`{"version":1}`)},
+			}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := ShadowPush(shadow, bareRemote, "main"); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err = RemoteObjectFormat(fileURL)
+			if err != nil {
+				t.Fatalf("RemoteObjectFormat(%s) populated: %v", fileURL, err)
+			}
+			if got != wantFmt {
+				t.Fatalf("file:// populated format = %q, want %q", got, wantFmt)
+			}
+		})
+	}
+
+	t.Run("parseRemoteObjectFormat-unit", func(t *testing.T) {
+		sha1Hex := strings.Repeat("a", 40)
+		sha256Hex := strings.Repeat("b", 64)
+
+		if got := parseRemoteObjectFormat([]byte(sha256Hex+"\trefs/heads/main\n"), nil); got != "sha256" {
+			t.Fatalf("got %q, want sha256", got)
+		}
+		if got := parseRemoteObjectFormat([]byte("ref: refs/heads/main\tHEAD\n"+sha1Hex+"\trefs/heads/main\n"), nil); got != "sha1" {
+			t.Fatalf("got %q, want sha1", got)
+		}
+		v2Trace := []byte("00:00:00 pkt-line.c:85 packet: ls-remote< object-format=sha256\n")
+		if got := parseRemoteObjectFormat(nil, v2Trace); got != "sha256" {
+			t.Fatalf("v2 trace got %q, want sha256", got)
+		}
+		v1Trace := []byte("00:00:00 pkt-line.c:85 packet: ls-remote< 0000000000000000000000000000000000000000 capabilities^{}\x00object-format=sha256 symref=HEAD:refs/heads/main\n")
+		if got := parseRemoteObjectFormat(nil, v1Trace); got != "sha256" {
+			t.Fatalf("v1 trace got %q, want sha256", got)
+		}
+		if got := parseRemoteObjectFormat(nil, nil); got != "sha1" {
+			t.Fatalf("legacy fallback got %q, want sha1", got)
+		}
+	})
+}

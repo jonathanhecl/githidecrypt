@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jonathanhecl/githidecrypt/internal/gitexec"
+	"github.com/jonathanhecl/githidecrypt/internal/vault"
 )
 
 func TestCLIUnitFlagsAndHelp(t *testing.T) {
@@ -78,6 +79,16 @@ func TestCLIUnitFlagsAndHelp(t *testing.T) {
 			if !strings.Contains(errBuf.String(), "shell history") {
 				t.Fatalf("expected shell history warning for %v, got: %s", sub, errBuf.String())
 			}
+		}
+	})
+
+	t.Run("invalid-object-format", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if code := Run([]string{"init", "--object-format", "md5", "/tmp/r"}, &out, &errBuf); code == 0 {
+			t.Fatal("expected unsupported --object-format to fail")
+		}
+		if !strings.Contains(errBuf.String(), "unsupported object format") {
+			t.Fatalf("unexpected error output: %s", errBuf.String())
 		}
 	})
 }
@@ -624,6 +635,172 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 		}
 		if _, errOut, code := runCLI(t, repoA, "unlock", "--key-file", key2, "--password"); code != 0 {
 			t.Fatalf("unlock after rekey failed: %s", errOut)
+		}
+	})
+
+	t.Run("sha256-remote-auto-detect-push-verify-clone", func(t *testing.T) {
+		tmp := t.TempDir()
+		passFile := filepath.Join(tmp, "vault.pass")
+		if err := os.WriteFile(passFile, []byte("sha256-auto-detect-passphrase\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bareRemote := filepath.Join(tmp, "remote-sha256.git")
+		if err := gitexec.InitRepo(bareRemote, "sha256", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		remoteURL := "file://" + filepath.ToSlash(bareRemote)
+		repoA := filepath.Join(tmp, "repoA")
+		repoB := filepath.Join(tmp, "repoB")
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// init WITHOUT --object-format against an empty sha256 remote over file://
+		out, errOut, code := runCLI(t, repoA, "init", "--password-file", passFile, remoteURL)
+		if code != 0 {
+			t.Fatalf("init failed (%d): %s\n%s", code, out, errOut)
+		}
+		gitDirA, err := gitexec.GitDir(repoA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmtA, err := gitexec.ObjectFormat(gitDirA)
+		if err != nil || fmtA != "sha256" {
+			t.Fatalf("local ObjectFormat = %q (err=%v), want sha256", fmtA, err)
+		}
+
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "hello.txt"), []byte("sha256 remote works\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", ".")
+		runGitTest(t, repoA, "commit", "-m", "Initial sha256 commit")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		out, errOut, code = runCLI(t, repoA, "verify", "--full")
+		if code != 0 {
+			t.Fatalf("verify --full failed (%d): %s\n%s", code, out, errOut)
+		}
+		if !strings.Contains(out, "ObjectFormat: sha256") {
+			t.Fatalf("expected ObjectFormat: sha256 in verify output, got:\n%s", out)
+		}
+
+		out, errOut, code = runCLI(t, tmp, "clone", "--password-file", passFile, remoteURL, repoB)
+		if code != 0 {
+			t.Fatalf("clone failed (%d): %s\n%s", code, out, errOut)
+		}
+		gitDirB, err := gitexec.GitDir(repoB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmtB, err := gitexec.ObjectFormat(gitDirB)
+		if err != nil || fmtB != "sha256" {
+			t.Fatalf("cloned repoB ObjectFormat = %q (err=%v), want sha256", fmtB, err)
+		}
+		if got, want := runGitTest(t, repoB, "rev-parse", "main"), runGitTest(t, repoA, "rev-parse", "main"); got != want {
+			t.Fatalf("sha256 main OID mismatch: got %s want %s", got, want)
+		}
+		gotBytes, err := os.ReadFile(filepath.Join(repoB, "hello.txt"))
+		if err != nil || string(gotBytes) != "sha256 remote works\n" {
+			t.Fatalf("cloned hello.txt mismatch: got %q err=%v", string(gotBytes), err)
+		}
+	})
+
+	t.Run("init-explicit-object-format-sha256-and-mismatch-guard", func(t *testing.T) {
+		tmp := t.TempDir()
+		passFile := filepath.Join(tmp, "vault.pass")
+		if err := os.WriteFile(passFile, []byte("explicit-sha256-passphrase\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bareRemote := filepath.Join(tmp, "remote-sha1.git")
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		repoA := filepath.Join(tmp, "repoA")
+		repoB := filepath.Join(tmp, "repoB")
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, errOut, code := runCLI(t, repoA, "init", "--object-format=sha256", "--password-file", passFile, bareRemote); code != 0 {
+			t.Fatalf("init --object-format=sha256 failed: %s", errOut)
+		}
+		gitDirA, err := gitexec.GitDir(repoA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotFmt, err := gitexec.ObjectFormat(gitDirA); err != nil || gotFmt != "sha256" {
+			t.Fatalf("local ObjectFormat = %q (err=%v), want sha256", gotFmt, err)
+		}
+
+		// Re-initializing an existing sha256 repo with --object-format=sha1 must fail.
+		if _, errOut, code := runCLI(t, repoA, "init", "--object-format=sha1", "--force", "--password-file", passFile, bareRemote); code == 0 {
+			t.Fatal("expected init --object-format=sha1 on existing sha256 repo to fail")
+		} else if !strings.Contains(errOut, "does not match --object-format=sha1") {
+			t.Fatalf("unexpected mismatch error: %s", errOut)
+		}
+
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "item.txt"), []byte("decoupled sha256 local on sha1 remote\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", ".")
+		runGitTest(t, repoA, "commit", "-m", "SHA256 local over SHA1 remote")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		if _, errOut, code := runCLI(t, tmp, "clone", "--password-file", passFile, bareRemote, repoB); code != 0 {
+			t.Fatalf("clone failed: %s", errOut)
+		}
+		gitDirB, err := gitexec.GitDir(repoB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotFmt, err := gitexec.ObjectFormat(gitDirB); err != nil || gotFmt != "sha256" {
+			t.Fatalf("cloned repoB ObjectFormat = %q (err=%v), want sha256", gotFmt, err)
+		}
+	})
+
+	t.Run("self-heal-stale-sha1-shadow-for-sha256-remote", func(t *testing.T) {
+		tmp := t.TempDir()
+		passFile := filepath.Join(tmp, "vault.pass")
+		if err := os.WriteFile(passFile, []byte("self-heal-shadow-passphrase\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bareRemote := filepath.Join(tmp, "remote-sha256.git")
+		if err := gitexec.InitRepo(bareRemote, "sha256", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		repoA := filepath.Join(tmp, "repoA")
+		if err := gitexec.InitRepo(repoA, "sha1", "main", false); err != nil {
+			t.Fatal(err)
+		}
+		gitDirA, err := gitexec.GitDir(repoA)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate a stale empty sha1 shadow repository left over from an older version.
+		shadowDir := vault.ShadowDirForLocal(gitDirA, bareRemote)
+		if err := gitexec.InitRepo(shadowDir, "sha1", vault.DefaultVaultBranch, true); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, errOut, code := runCLI(t, repoA, "init", "--password-file", passFile, bareRemote); code != 0 {
+			t.Fatalf("init failed: %s", errOut)
+		}
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "healed.txt"), []byte("self-healed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", ".")
+		runGitTest(t, repoA, "commit", "-m", "Push heals shadow format")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		if gotFmt, err := gitexec.ObjectFormat(shadowDir); err != nil || gotFmt != "sha256" {
+			t.Fatalf("expected shadow repo to self-heal to sha256, got %q (err=%v)", gotFmt, err)
 		}
 	})
 }

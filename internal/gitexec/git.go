@@ -18,6 +18,8 @@ var (
 	ErrNonFastForward = errors.New("gitexec: non-fast-forward push rejected")
 	// ErrNotFound is returned when a requested git config key or ref does not exist.
 	ErrNotFound = errors.New("gitexec: not found")
+	// ErrHashAlgorithmMismatch is returned when local/shadow and remote repositories use different hash algorithms (sha1 vs sha256).
+	ErrHashAlgorithmMismatch = errors.New("gitexec: remote hash algorithm mismatch")
 )
 
 // RawObject represents an uncompressed Git object payload without the object header.
@@ -111,6 +113,105 @@ func ObjectFormat(gitDir string) (string, error) {
 		return "sha1", nil
 	}
 	return fmtStr, nil
+}
+
+// NormalizeObjectFormat validates and normalizes a Git object format flag ("", "sha1", or "sha256").
+func NormalizeObjectFormat(format string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "":
+		return "", nil
+	case "sha1":
+		return "sha1", nil
+	case "sha256":
+		return "sha256", nil
+	default:
+		return "", fmt.Errorf("gitexec: unsupported object format %q (expected sha1 or sha256)", format)
+	}
+}
+
+// RemoteObjectFormat detects whether remoteURL uses "sha1" or "sha256".
+func RemoteObjectFormat(remoteURL string) (string, error) {
+	if info, err := os.Stat(remoteURL); err == nil && info.IsDir() {
+		if fmtStr, fmtErr := ObjectFormat(remoteURL); fmtErr == nil && (fmtStr == "sha1" || fmtStr == "sha256") {
+			return fmtStr, nil
+		}
+	}
+
+	cmd := exec.Command("git", "-c", "protocol.version=2", "ls-remote", "--symref", remoteURL)
+	cmd.Env = SanitizedEnv("GIT_TRACE_PACKET=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := filterPacketTraceLines(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", fmt.Errorf("git ls-remote %s: %s", remoteURL, msg)
+	}
+	return parseRemoteObjectFormat(stdout.Bytes(), stderr.Bytes()), nil
+}
+
+func filterPacketTraceLines(raw string) string {
+	lines := strings.Split(raw, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.Contains(line, "pkt-line.c:") || strings.Contains(line, "packet:") {
+			continue
+		}
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			kept = append(kept, trimmed)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+func parseRemoteObjectFormat(stdout, stderr []byte) string {
+	for _, line := range strings.Split(string(stdout), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] == "ref:" {
+			continue
+		}
+		if isHexLen(fields[0], 64) {
+			return "sha256"
+		}
+		if isHexLen(fields[0], 40) {
+			return "sha1"
+		}
+	}
+
+	for _, line := range strings.Split(string(stderr), "\n") {
+		if !strings.Contains(line, "packet:") {
+			continue
+		}
+		_, after, ok := strings.Cut(line, "< ")
+		if !ok {
+			continue
+		}
+		cleaned := strings.ReplaceAll(after, "\x00", " ")
+		for _, tok := range strings.Fields(cleaned) {
+			switch tok {
+			case "object-format=sha256":
+				return "sha256"
+			case "object-format=sha1":
+				return "sha1"
+			}
+		}
+	}
+	return "sha1"
+}
+
+func isHexLen(s string, want int) bool {
+	if len(s) != want {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 // InitRepo initializes a new Git repository at dir.
@@ -438,6 +539,10 @@ func ShadowFetch(shadowDir, remoteURL, branch string) (tipOID string, exists boo
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "mismatched algorithms") ||
+			strings.Contains(lower, "does not support this repository's hash algorithm") {
+			return "", false, fmt.Errorf("%w: %s", ErrHashAlgorithmMismatch, msg)
+		}
 		if strings.Contains(lower, "couldn't find remote ref") ||
 			strings.Contains(lower, "remote repository is empty") ||
 			strings.Contains(lower, "no such ref was fetched") {
@@ -484,6 +589,10 @@ func shadowPush(shadowDir, remoteURL, branch string, force bool) error {
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "mismatched algorithms") ||
+			strings.Contains(lower, "does not support this repository's hash algorithm") {
+			return fmt.Errorf("%w: %s", ErrHashAlgorithmMismatch, msg)
+		}
 		if !force && (strings.Contains(lower, "non-fast-forward") ||
 			strings.Contains(lower, "fetch first") ||
 			strings.Contains(lower, "[rejected]")) {

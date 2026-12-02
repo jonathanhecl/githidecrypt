@@ -154,6 +154,7 @@ make build-linux
 # 1. Create and initialize a local encrypted repository
 mkdir my-secret-repo && cd my-secret-repo
 githidecrypt init git@github.com:your-user/your-opaque-repo.git
+# (Automatically detects SHA-256 remotes, or pass --object-format=sha256 explicitly)
 
 # 2. Work with standard Git commands
 echo "API_KEY=super-secret" > .env.local
@@ -523,7 +524,7 @@ For large vaults, `verify --full` and `rekey` stream objects out of a single `gi
 
 | Category | Command | Purpose |
 |---|---|---|
-| **Repository** | `githidecrypt init [--remote origin] [--branch main] [--key-file <path>] [--password \| --password-file <path>] [--force] [url]` | Configure remote transport and local encryption key |
+| **Repository** | `githidecrypt init [--remote origin] [--branch main] [--object-format sha1\|sha256] [--key-file <path>] [--password \| --password-file <path>] [--force] [url]` | Configure remote transport and local encryption key (auto-detects remote SHA-1/SHA-256) |
 | **Repository** | `githidecrypt clone [--branch main] [--key-file <path>] [--password \| --password-file <path>] [--recovery-key-file <path>] <url> [dir]` | Verify key, clone vault, and checkout default branch |
 | **Repository** | `githidecrypt status [--remote origin]` | Display remote config, object format, key status, and helper path |
 | **Repository** | `githidecrypt verify [--remote origin] [--full] [--key-file <path>] [--password \| --password-file <path>] [--recovery-key-file <path>]` | Verify `vault.json` & `refs.enc` (`--full` audits all objects + graph) |
