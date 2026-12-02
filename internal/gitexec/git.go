@@ -42,13 +42,16 @@ var gitContextEnvKeys = map[string]bool{
 	"GIT_COMMON_DIR":                   true,
 	"GIT_QUARANTINE_PATH":              true,
 	"GIT_PREFIX":                       true,
+	"LC_ALL":                           true,
+	"LC_MESSAGES":                      true,
+	"LANGUAGE":                         true,
 }
 
 // SanitizedEnv returns os.Environ() with Git repository context variables stripped
 // so subprocesses targeting another repository (like the shadow bare repo) cannot be polluted.
 func SanitizedEnv(extra ...string) []string {
 	env := os.Environ()
-	out := make([]string, 0, len(env)+len(extra)+1)
+	out := make([]string, 0, len(env)+len(extra)+3)
 	for _, entry := range env {
 		key, _, found := strings.Cut(entry, "=")
 		if found && gitContextEnvKeys[key] {
@@ -56,7 +59,7 @@ func SanitizedEnv(extra ...string) []string {
 		}
 		out = append(out, entry)
 	}
-	out = append(out, "GIT_TERMINAL_PROMPT=0")
+	out = append(out, "GIT_TERMINAL_PROMPT=0", "LC_MESSAGES=C", "LANGUAGE=C")
 	out = append(out, extra...)
 	return out
 }

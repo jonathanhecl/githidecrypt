@@ -31,6 +31,8 @@ const (
 	EnvPasswordFile = "GITHIDECRYPT_PASSWORD_FILE"
 	// EnvPassphrase specifies a passphrase directly for automated environments.
 	EnvPassphrase = "GITHIDECRYPT_PASSPHRASE"
+	// EnvAskPassword forces an interactive TTY passphrase prompt when set to a truthy value.
+	EnvAskPassword = "GITHIDECRYPT_ASK_PASSWORD"
 	// EnvRecoveryKeyFile specifies a recovery key file path when CLI flags are omitted.
 	EnvRecoveryKeyFile = "GITHIDECRYPT_RECOVERY_KEY_FILE"
 	// EnvRecoveryKey specifies a formatted recovery key string directly.
@@ -38,56 +40,153 @@ const (
 )
 
 var (
-	// ErrConflictingKeySources is returned when both password-file and key-file are set.
-	ErrConflictingKeySources = errors.New("crypto: --password-file and --key-file are mutually exclusive")
+	// ErrConflictingKeySources is returned when conflicting password sources are set simultaneously.
+	ErrConflictingKeySources = errors.New("crypto: --password and --password-file are mutually exclusive")
 	// ErrNoKeySource is returned when no secret source is available.
 	ErrNoKeySource = errors.New("crypto: no password or key source provided")
 )
 
 // KeySource configures how a secret is obtained from flags, environment, or TTY.
 type KeySource struct {
-	PasswordFile string
-	KeyFile      string
-	Passphrase   string
-	Interactive  bool
-	Confirm      bool
-	MinLen       int
-	Prompt       string
-	NoEnv        bool
+	PasswordFile     string
+	KeyFile          string
+	Passphrase       string
+	AskPassword      bool
+	Interactive      bool
+	Confirm          bool
+	MinLen           int
+	Prompt           string
+	NoEnv            bool
+	ReadPasswordFunc func(prompt string, confirm bool, minLen int) ([]byte, error)
+}
+
+// CombineSecrets derives a domain-separated 32-byte combined secret from both a
+// password and a key file so that both factors are required simultaneously.
+func CombineSecrets(password, keyFile []byte) []byte {
+	passSum := sha256.Sum256(password)
+	defer ZeroBytes(passSum[:])
+	keySum := sha256.Sum256(keyFile)
+	defer ZeroBytes(keySum[:])
+
+	h := sha256.New()
+	_, _ = h.Write([]byte("githidecrypt/v1/combined-secret\x00"))
+	_, _ = h.Write(passSum[:])
+	_, _ = h.Write(keySum[:])
+	return h.Sum(nil)
+}
+
+func isTruthyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func readInteractive(src KeySource) ([]byte, error) {
+	if src.ReadPasswordFunc != nil {
+		prompt := src.Prompt
+		if prompt == "" {
+			prompt = "Enter githidecrypt passphrase: "
+		}
+		minLen := src.MinLen
+		if src.Confirm && minLen == 0 {
+			minLen = MinInteractivePasswordLen
+		}
+		pw, err := src.ReadPasswordFunc(prompt, src.Confirm, minLen)
+		if err != nil {
+			return nil, err
+		}
+		if len(pw) == 0 {
+			ZeroBytes(pw)
+			return nil, ErrEmptySecret
+		}
+		if minLen > 0 && len(pw) < minLen {
+			ZeroBytes(pw)
+			return nil, fmt.Errorf("crypto: passphrase must be at least %d characters", minLen)
+		}
+		return pw, nil
+	}
+	return readInteractiveTTY(src)
+}
+
+func resolveSecretPair(keyPath, passFile, passphrase string, askPass bool, src KeySource) ([]byte, error) {
+	var keyBytes []byte
+	if keyPath != "" {
+		var err error
+		keyBytes, err = readBinaryKeyFile(keyPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var passBytes []byte
+	var err error
+	switch {
+	case passFile != "":
+		passBytes, err = readPasswordFile(passFile)
+	case passphrase != "":
+		passBytes = append([]byte(nil), passphrase...)
+	case askPass:
+		passBytes, err = readInteractive(src)
+	}
+	if err != nil {
+		ZeroBytes(keyBytes)
+		return nil, err
+	}
+
+	if len(keyBytes) > 0 && len(passBytes) > 0 {
+		defer ZeroBytes(keyBytes)
+		defer ZeroBytes(passBytes)
+		return CombineSecrets(passBytes, keyBytes), nil
+	}
+	if len(keyBytes) > 0 {
+		return keyBytes, nil
+	}
+	return passBytes, nil
 }
 
 // ReadSecret resolves a raw secret from explicit files, environment variables, or /dev/tty.
+// A binary key file and a password source may be combined simultaneously.
 func ReadSecret(src KeySource) ([]byte, error) {
-	if src.PasswordFile != "" && src.KeyFile != "" {
+	explicitPassCount := 0
+	if src.PasswordFile != "" {
+		explicitPassCount++
+	}
+	if src.Passphrase != "" {
+		explicitPassCount++
+	}
+	if src.AskPassword {
+		explicitPassCount++
+	}
+	if explicitPassCount > 1 {
 		return nil, ErrConflictingKeySources
 	}
 
-	if src.KeyFile != "" {
-		return readBinaryKeyFile(src.KeyFile)
-	}
-	if src.PasswordFile != "" {
-		return readPasswordFile(src.PasswordFile)
-	}
-	if src.Passphrase != "" {
-		return []byte(src.Passphrase), nil
+	if src.KeyFile != "" || explicitPassCount > 0 {
+		return resolveSecretPair(src.KeyFile, src.PasswordFile, src.Passphrase, src.AskPassword, src)
 	}
 
 	if !src.NoEnv {
-		if envKey := os.Getenv(EnvKeyFile); envKey != "" {
-			return readBinaryKeyFile(envKey)
+		envKey := os.Getenv(EnvKeyFile)
+		envPassFile := os.Getenv(EnvPasswordFile)
+		envPass := os.Getenv(EnvPassphrase)
+		envAskPass := isTruthyEnv(os.Getenv(EnvAskPassword))
+
+		if envAskPass && (envPassFile != "" || envPass != "") {
+			return nil, ErrConflictingKeySources
 		}
-		if envPassFile := os.Getenv(EnvPasswordFile); envPassFile != "" {
-			return readPasswordFile(envPassFile)
-		}
-		if envPass := os.Getenv(EnvPassphrase); envPass != "" {
-			return []byte(envPass), nil
+
+		if envKey != "" || envPassFile != "" || envPass != "" || envAskPass {
+			return resolveSecretPair(envKey, envPassFile, envPass, envAskPass, src)
 		}
 	}
 
 	if !src.Interactive {
 		return nil, ErrNoKeySource
 	}
-	return readInteractiveTTY(src)
+	return readInteractive(src)
 }
 
 func readBinaryKeyFile(path string) ([]byte, error) {

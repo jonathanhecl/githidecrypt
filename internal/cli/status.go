@@ -58,13 +58,17 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	full := fs.Bool("full", false, "Decrypt and verify every object, Git OID hash, and full ref graph")
 	passwordFile := fs.String("password-file", "", "Read passphrase from file if local key is locked")
 	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file if local key is locked")
+	askPassword := fs.Bool("password", false, "Prompt interactively for passphrase at runtime (can be combined with --key-file)")
 	recoveryKeyFile := fs.String("recovery-key-file", "", "Read formatted recovery key (GHC1-...) if local key is locked")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
-	if err := validateSecretFlags(*passwordFile, *keyFile, *recoveryKeyFile); err != nil {
+	if err := validateSecretFlags(*passwordFile, *keyFile, *recoveryKeyFile, *askPassword); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return unexpectedArgsError(*askPassword, "usage: githidecrypt verify [options]")
 	}
 
 	ctx, err := resolveRemoteContext(".", *remoteName)
@@ -82,7 +86,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	}
 
 	var ks *crypto.KeySet
-	if *passwordFile == "" && *keyFile == "" && *recoveryKeyFile == "" {
+	if *passwordFile == "" && *keyFile == "" && *recoveryKeyFile == "" && !*askPassword {
 		if rec, loadErr := crypto.LoadLocalKey(ctx.GitDir, *remoteName); loadErr == nil {
 			ks, err = rec.DeriveLocalKeySet()
 			if err != nil {
@@ -92,7 +96,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	}
 	if ks == nil {
 		var mk []byte
-		mk, ks, err = unlockKeySetFromHeader(snap.Header, *passwordFile, *keyFile, *recoveryKeyFile, fmt.Sprintf("Enter githidecrypt passphrase for %s: ", *remoteName))
+		mk, ks, err = unlockKeySetFromHeader(snap.Header, *passwordFile, *keyFile, *recoveryKeyFile, *askPassword, fmt.Sprintf("Enter githidecrypt passphrase for %s: ", *remoteName))
 		if err != nil {
 			return err
 		}

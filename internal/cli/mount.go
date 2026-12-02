@@ -30,17 +30,18 @@ func runMount(args []string, stdout, stderr io.Writer) error {
 	debug := fs.Bool("debug", false, "Enable FUSE debug logging")
 	passwordFile := fs.String("password-file", "", "Read passphrase from file")
 	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file")
+	askPassword := fs.Bool("password", false, "Prompt interactively for passphrase at runtime (can be combined with --key-file)")
 	keyFD := fs.Int("key-fd", 0, "Internal: file descriptor carrying master key JSON")
 	readyFD := fs.Int("ready-fd", 0, "Internal: file descriptor to signal mount readiness")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
-	if *passwordFile != "" && *keyFile != "" {
-		return crypto.ErrConflictingKeySources
+	if err := validateSecretFlags(*passwordFile, *keyFile, "", *askPassword); err != nil {
+		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: githidecrypt mount [options] <cipher-dir> <mountpoint>")
+		return unexpectedArgsError(*askPassword && fs.NArg() > 2, "usage: githidecrypt mount [options] <cipher-dir> <mountpoint>")
 	}
 
 	cipherDir, err := filepath.Abs(fs.Arg(0))
@@ -75,7 +76,7 @@ func runMount(args []string, stdout, stderr io.Writer) error {
 		if *initFlag {
 			return fmt.Errorf("cipher directory %s is already initialized", cipherDir)
 		}
-		secret, err := readSecretForCommand(*passwordFile, *keyFile, false, fmt.Sprintf("Enter passphrase for FUSE workspace %s: ", cipherDir))
+		secret, err := readSecretForCommand(*passwordFile, *keyFile, *askPassword, false, fmt.Sprintf("Enter passphrase for FUSE workspace %s: ", cipherDir))
 		if err != nil {
 			return err
 		}
@@ -96,7 +97,7 @@ func runMount(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 
-		secret, err := readSecretForCommand(*passwordFile, *keyFile, true, "Enter new passphrase for FUSE workspace (min 12 chars): ")
+		secret, err := readSecretForCommand(*passwordFile, *keyFile, *askPassword, true, "Enter new passphrase for FUSE workspace (min 12 chars): ")
 		if err != nil {
 			return err
 		}

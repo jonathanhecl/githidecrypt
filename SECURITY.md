@@ -23,6 +23,7 @@ The remote repository stores a single neutral branch (`main` by default) with sy
 ### Local Workstation Assumptions
 
 - Without the optional Linux FUSE workspace (`githidecrypt mount`), your local working tree and `.git/` remain plaintext for native Git performance and AI agent transparency.
+- Interactive `--password` and `--new-password` flags accept **no** command-line value: typed passphrases are always read directly from `/dev/tty` at runtime so they are never recorded in shell history.
 - When unlocked, the derived 32-byte master key is cached locally in `.git/githidecrypt/remotes/<remote>.key` with `0600` permissions. Run `githidecrypt lock` on shared machines to overwrite and remove it.
 - Anyone with read/write access to your local machine while unlocked—or with both your passphrase/key-file and the remote—can access the vault.
 
@@ -32,7 +33,8 @@ The remote repository stores a single neutral branch (`main` by default) with sy
 
 | Layer | Primitive | Purpose |
 |---|---|---|
-| KDF | **Argon2id** (`salt=32B`, `t=3`, `m=64 MiB`, `p=4`) | Derives 32-byte master key from passphrase or binary key file |
+| Combined 2FA Secret | **SHA-256** (`"githidecrypt/v1/combined-secret\x00" \|\| SHA-256(password) \|\| SHA-256(keyFile)`) | Domain-separated combination when both a binary key file and a passphrase are used together |
+| KDF | **Argon2id** (`salt=32B`, `t=3`, `m=64 MiB`, `p=4`) | Derives 32-byte master key from passphrase, binary key file, or combined 2FA secret |
 | Key Expansion | **HKDF-SHA256** | Domain-separated 32-byte subkeys (`keycheck`, `object-enc`, `object-id`, `refs-enc`, FUSE keys) |
 | AEAD | **XChaCha20-Poly1305** (24-byte CSPRNG nonce) | Authenticated encryption for every Git object, `refs.enc`, and `key_check` |
 | Object Addressing | **HMAC-SHA256** (`ObjectIDKey`, `oid`) | Maps Git OIDs to opaque paths `objects/<2hex>/<62hex>.enc` without leaking hashes |

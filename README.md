@@ -282,13 +282,15 @@ flowchart TD
 
 ## Initialization Modes
 
-`githidecrypt init` supports three ways to supply the root secret:
+`githidecrypt init` supports five ways to supply the root secret (single-factor or two-factor combined):
 
 | Mode | Flag | Best For | Behavior |
 |---|---|---|---|
-| **Interactive Passphrase** | *(default)* | Everyday developers | Prompts twice via `/dev/tty` (min 12 chars); never touches stdin used by Git. |
+| **Interactive Passphrase** | *(default)* or `--password` | Everyday developers | Prompts twice via `/dev/tty` (min 12 chars); never touches stdin or shell history. |
 | **Passphrase File** | `--password-file <path>` | Scripts & reproducible setups | Reads passphrase from file (strips one trailing `\n` or `\r\n`). |
 | **Binary Key File** | `--key-file <path>` | Maximum entropy & CI/CD | Reads 32+ raw CSPRNG bytes generated via `githidecrypt keygen` (`0600`). |
+| **Key File + Interactive Passphrase (2FA)** | `--key-file <path> --password` | High-security interactive | Prompts passphrase via `/dev/tty` at runtime and combines both factors (`CombineSecrets`) before Argon2id. |
+| **Key File + Passphrase File (2FA)** | `--key-file <path> --password-file <path>` | High-security automation | Combines key file + passphrase file (`CombineSecrets`) before Argon2id. |
 
 ```bash
 # 1. Interactive passphrase (minimum 12 characters, confirmed via /dev/tty)
@@ -300,10 +302,16 @@ githidecrypt init --password-file ~/.secrets/repo.pass git@github.com:user/vault
 # 3. Random 32-byte binary key file
 githidecrypt keygen --out ~/.secrets/repo.key
 githidecrypt init --key-file ~/.secrets/repo.key git@github.com:user/vault.git
+
+# 4. Two-factor: key file + interactive passphrase (prompted at runtime, never in shell history)
+githidecrypt init --key-file ~/.secrets/repo.key --password git@github.com:user/vault.git
+
+# 5. Two-factor: key file + passphrase file
+githidecrypt init --key-file ~/.secrets/repo.key --password-file ~/.secrets/repo.pass git@github.com:user/vault.git
 ```
 
 > [!NOTE]
-> `--password-file` and `--key-file` are mutually exclusive. Interactive prompts open `/dev/tty` directly so Git's remote-helper stdin protocol stream is never disturbed.
+> `--password` takes **no value** on the command line so typed passwords are never recorded in terminal history—it always prompts via `/dev/tty`. `--password` and `--password-file` are mutually exclusive, while `--key-file` can be combined with either one. Interactive prompts open `/dev/tty` directly so Git's remote-helper stdin protocol stream is never disturbed.
 
 ---
 
@@ -454,6 +462,10 @@ Need **local files at rest** encrypted on your workstation disk too? On Linux (t
 ```bash
 # Initialize and mount an encrypted local workspace (Linux)
 githidecrypt mount --init --password-file ~/.secrets/ws.pass ~/vault-cipher ~/workspace
+# Or with two-factor key file + interactive passphrase (prompted at runtime):
+githidecrypt mount --init --key-file ~/.secrets/ws.key --password ~/vault-cipher ~/workspace
+# Or with two-factor key file + passphrase file:
+githidecrypt mount --init --key-file ~/.secrets/ws.key --password-file ~/.secrets/ws.pass ~/vault-cipher ~/workspace
 
 # Work inside ~/workspace normally (encrypted on local disk AND encrypted on remote)
 cd ~/workspace
@@ -511,25 +523,28 @@ For large vaults, `verify --full` and `rekey` stream objects out of a single `gi
 
 | Category | Command | Purpose |
 |---|---|---|
-| **Repository** | `githidecrypt init [--remote origin] [--branch main] [--password-file \| --key-file] [--force] [url]` | Configure remote transport and local encryption key |
-| **Repository** | `githidecrypt clone [--branch main] [--password-file \| --key-file \| --recovery-key-file] <url> [dir]` | Verify key, clone vault, and checkout default branch |
+| **Repository** | `githidecrypt init [--remote origin] [--branch main] [--key-file <path>] [--password \| --password-file <path>] [--force] [url]` | Configure remote transport and local encryption key |
+| **Repository** | `githidecrypt clone [--branch main] [--key-file <path>] [--password \| --password-file <path>] [--recovery-key-file <path>] <url> [dir]` | Verify key, clone vault, and checkout default branch |
 | **Repository** | `githidecrypt status [--remote origin]` | Display remote config, object format, key status, and helper path |
-| **Repository** | `githidecrypt verify [--remote origin] [--full] [--password-file \| --key-file \| --recovery-key-file]` | Verify `vault.json` & `refs.enc` (`--full` audits all objects + graph) |
-| **Repository** | `githidecrypt rekey [--remote origin] [--password-file \| --key-file \| --recovery-key-file] [--new-password-file \| --new-key-file] [--purge-history]` | Rotate master key and re-encrypt every vault object and ref |
+| **Repository** | `githidecrypt verify [--remote origin] [--full] [--key-file <path>] [--password \| --password-file <path>] [--recovery-key-file <path>]` | Verify `vault.json` & `refs.enc` (`--full` audits all objects + graph) |
+| **Repository** | `githidecrypt rekey [--remote origin] [--key-file <path>] [--password \| --password-file <path>] [--recovery-key-file <path>] [--new-key-file <path>] [--new-password \| --new-password-file <path>] [--purge-history]` | Rotate master key and re-encrypt every vault object and ref |
 | **Keys** | `githidecrypt keygen --out <path> [--force]` | Generate a 32-byte random binary key file (`0600`) |
-| **Keys** | `githidecrypt unlock [--remote origin] [--password-file \| --key-file \| --recovery-key-file]` | Verify secret against remote `vault.json` and cache key locally |
+| **Keys** | `githidecrypt unlock [--remote origin] [--key-file <path>] [--password \| --password-file <path>] [--recovery-key-file <path>]` | Verify secret against remote `vault.json` and cache key locally |
 | **Keys** | `githidecrypt lock [--remote origin]` | Zero-overwrite and remove cached local key |
-| **Keys** | `githidecrypt recovery-key <create\|revoke> [--remote origin] [--out <path>]` | Create or revoke an exportable `GHC1-...` recovery key |
-| **FUSE (Linux)** | `githidecrypt mount [--init] [--foreground] [--allow-other] [--password-file \| --key-file] <cipher-dir> <mountpoint>` | Mount encrypted local workspace over Linux FUSE |
+| **Keys** | `githidecrypt recovery-key <create\|revoke> [--remote origin] [--out <path>] [--key-file <path>] [--password \| --password-file <path>]` | Create or revoke an exportable `GHC1-...` recovery key |
+| **FUSE (Linux)** | `githidecrypt mount [--init] [--foreground] [--allow-other] [--key-file <path>] [--password \| --password-file <path>] <cipher-dir> <mountpoint>` | Mount encrypted local workspace over Linux FUSE |
 | **FUSE (Linux)** | `githidecrypt umount <mountpoint>` | Unmount FUSE workspace |
 
 ### Environment Variables (Automation & CI)
+
+Combine `GITHIDECRYPT_KEY_FILE` with `GITHIDECRYPT_PASSWORD_FILE`, `GITHIDECRYPT_PASSPHRASE`, or `GITHIDECRYPT_ASK_PASSWORD=1` to unlock two-factor vaults during native Git operations (`git clone`, `git push`, `git pull`).
 
 | Variable | Effect |
 |---|---|
 | `GITHIDECRYPT_KEY_FILE` | Path to 32+ byte binary key file |
 | `GITHIDECRYPT_PASSWORD_FILE` | Path to passphrase file |
 | `GITHIDECRYPT_PASSPHRASE` | Passphrase string directly |
+| `GITHIDECRYPT_ASK_PASSWORD` | Set to `1`/`true`/`yes` to prompt interactively via `/dev/tty` (useful with `GITHIDECRYPT_KEY_FILE`) |
 | `GITHIDECRYPT_RECOVERY_KEY_FILE` | Path to formatted `GHC1-...` recovery key file |
 | `GITHIDECRYPT_RECOVERY_KEY` | Formatted `GHC1-...` recovery key string directly |
 

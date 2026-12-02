@@ -17,6 +17,9 @@ import (
 // Version is overridden at build time with -ldflags "-X github.com/jonathanhecl/githidecrypt/internal/cli.Version=...".
 var Version = "dev"
 
+// interactivePasswordReader is an optional test hook overriding TTY passphrase prompts.
+var interactivePasswordReader func(prompt string, confirm bool, minLen int) ([]byte, error)
+
 // Run executes the githidecrypt CLI command and returns a process exit code.
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -107,6 +110,24 @@ func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
 	return fs
 }
 
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "invalid boolean value") && (strings.Contains(msg, "for -password") || strings.Contains(msg, "for -new-password")) {
+			return fmt.Errorf("%w: --password and --new-password take no value on the command line (passphrases are prompted interactively at runtime so they are never recorded in shell history; use --password alone or --password-file <path>)", err)
+		}
+		return err
+	}
+	return nil
+}
+
+func unexpectedArgsError(askPassword bool, usage string) error {
+	if askPassword {
+		return fmt.Errorf("--password takes no command-line value (passphrases are prompted interactively at runtime so they are never recorded in shell history); %s", usage)
+	}
+	return fmt.Errorf("%s", usage)
+}
+
 type remoteContext struct {
 	GitDir      string
 	RawURL      string
@@ -136,18 +157,20 @@ func resolveRemoteContext(dir, remoteName string) (*remoteContext, error) {
 	}, nil
 }
 
-func readSecretForCommand(passwordFile, keyFile string, confirm bool, prompt string) ([]byte, error) {
+func readSecretForCommand(passwordFile, keyFile string, askPassword, confirm bool, prompt string) ([]byte, error) {
 	minLen := 0
 	if confirm {
 		minLen = crypto.MinInteractivePasswordLen
 	}
 	return crypto.ReadSecret(crypto.KeySource{
-		PasswordFile: passwordFile,
-		KeyFile:      keyFile,
-		Interactive:  true,
-		Confirm:      confirm,
-		MinLen:       minLen,
-		Prompt:       prompt,
+		PasswordFile:     passwordFile,
+		KeyFile:          keyFile,
+		AskPassword:      askPassword,
+		Interactive:      true,
+		Confirm:          confirm,
+		MinLen:           minLen,
+		Prompt:           prompt,
+		ReadPasswordFunc: interactivePasswordReader,
 	})
 }
 
@@ -169,23 +192,17 @@ func deriveAndVerifyKeySet(secret []byte, hdr *vault.Header) ([]byte, *crypto.Ke
 	return mk, ks, nil
 }
 
-func validateSecretFlags(passwordFile, keyFile, recoveryKeyFile string) error {
-	if passwordFile != "" && keyFile != "" {
+func validateSecretFlags(passwordFile, keyFile, recoveryKeyFile string, askPassword bool) error {
+	if askPassword && passwordFile != "" {
 		return crypto.ErrConflictingKeySources
 	}
-	count := 0
-	for _, v := range []string{passwordFile, keyFile, recoveryKeyFile} {
-		if v != "" {
-			count++
-		}
-	}
-	if count > 1 {
-		return fmt.Errorf("flags --password-file, --key-file, and --recovery-key-file are mutually exclusive")
+	if recoveryKeyFile != "" && (passwordFile != "" || keyFile != "" || askPassword) {
+		return fmt.Errorf("flag --recovery-key-file is mutually exclusive with --password, --password-file, and --key-file")
 	}
 	return nil
 }
 
-func unlockKeySetFromHeader(hdr *vault.Header, passwordFile, keyFile, recoveryKeyFile, prompt string) ([]byte, *crypto.KeySet, error) {
+func unlockKeySetFromHeader(hdr *vault.Header, passwordFile, keyFile, recoveryKeyFile string, askPassword bool, prompt string) ([]byte, *crypto.KeySet, error) {
 	if recoveryKeyFile != "" {
 		rk, err := crypto.ReadRecoveryKey(recoveryKeyFile)
 		if err != nil {
@@ -203,7 +220,7 @@ func unlockKeySetFromHeader(hdr *vault.Header, passwordFile, keyFile, recoveryKe
 		}
 		return mk, ks, nil
 	}
-	secret, err := readSecretForCommand(passwordFile, keyFile, false, prompt)
+	secret, err := readSecretForCommand(passwordFile, keyFile, askPassword, false, prompt)
 	if err != nil {
 		return nil, nil, err
 	}

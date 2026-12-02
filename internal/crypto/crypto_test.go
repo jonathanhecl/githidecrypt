@@ -245,9 +245,132 @@ func TestReadSecret(t *testing.T) {
 		}
 	})
 
-	t.Run("mutually-exclusive", func(t *testing.T) {
-		if _, err := ReadSecret(KeySource{PasswordFile: passLF, KeyFile: validKey}); !errors.Is(err, ErrConflictingKeySources) {
+	t.Run("password-file-and-key-file-combined", func(t *testing.T) {
+		got, err := ReadSecret(KeySource{PasswordFile: passLF, KeyFile: validKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 32 {
+			t.Fatalf("got combined secret len %d, want 32", len(got))
+		}
+		passOnly, err := ReadSecret(KeySource{PasswordFile: passLF})
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyOnly, err := ReadSecret(KeySource{KeyFile: validKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(got, passOnly) || bytes.Equal(got, keyOnly) {
+			t.Fatal("combined secret must differ from password-only and key-only secrets")
+		}
+		got2, err := ReadSecret(KeySource{PasswordFile: passCRLF, KeyFile: validKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, got2) {
+			t.Fatal("combined secret must be deterministic across identical password/key inputs")
+		}
+	})
+
+	t.Run("interactive-password-and-key-file-combined", func(t *testing.T) {
+		want, err := ReadSecret(KeySource{PasswordFile: passLF, KeyFile: validKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		called := false
+		got, err := ReadSecret(KeySource{
+			KeyFile:     validKey,
+			AskPassword: true,
+			ReadPasswordFunc: func(prompt string, confirm bool, minLen int) ([]byte, error) {
+				called = true
+				return []byte("my-very-strong-passphrase"), nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !called {
+			t.Fatal("expected ReadPasswordFunc to be called")
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatal("interactive --password + --key-file must produce the exact same secret as --password-file + --key-file")
+		}
+	})
+
+	t.Run("conflicting-password-sources", func(t *testing.T) {
+		if _, err := ReadSecret(KeySource{PasswordFile: passLF, AskPassword: true}); !errors.Is(err, ErrConflictingKeySources) {
 			t.Fatalf("got %v, want ErrConflictingKeySources", err)
+		}
+	})
+
+	t.Run("keyfile-validated-before-prompt", func(t *testing.T) {
+		called := false
+		_, err := ReadSecret(KeySource{
+			KeyFile:     shortKey,
+			AskPassword: true,
+			ReadPasswordFunc: func(prompt string, confirm bool, minLen int) ([]byte, error) {
+				called = true
+				return []byte("my-very-strong-passphrase"), nil
+			},
+		})
+		if err == nil {
+			t.Fatal("expected error for short key file")
+		}
+		if called {
+			t.Fatal("expected key file validation to fail before prompting for password")
+		}
+	})
+
+	t.Run("env-combined-keyfile-and-password-file", func(t *testing.T) {
+		t.Setenv(EnvKeyFile, validKey)
+		t.Setenv(EnvPasswordFile, passLF)
+		want, err := ReadSecret(KeySource{PasswordFile: passLF, KeyFile: validKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadSecret(KeySource{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatal("env combined keyfile + password-file mismatch")
+		}
+	})
+
+	t.Run("env-combined-keyfile-and-ask-password", func(t *testing.T) {
+		t.Setenv(EnvKeyFile, validKey)
+		t.Setenv(EnvAskPassword, "1")
+		want, err := ReadSecret(KeySource{PasswordFile: passLF, KeyFile: validKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadSecret(KeySource{
+			ReadPasswordFunc: func(prompt string, confirm bool, minLen int) ([]byte, error) {
+				return []byte("my-very-strong-passphrase"), nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatal("env combined keyfile + ask-password mismatch")
+		}
+	})
+
+	t.Run("explicit-cli-ignores-env", func(t *testing.T) {
+		t.Setenv(EnvPasswordFile, passLF)
+		t.Setenv(EnvPassphrase, "env-secret-value")
+		keyOnly, err := os.ReadFile(validKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadSecret(KeySource{KeyFile: validKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, keyOnly) {
+			t.Fatal("explicit KeyFile alone must ignore env password sources")
 		}
 	})
 
@@ -261,6 +384,17 @@ func TestReadSecret(t *testing.T) {
 			t.Fatalf("got %q", got)
 		}
 	})
+}
+
+func TestCombineSecretsDomainSeparation(t *testing.T) {
+	a := CombineSecrets([]byte("ab"), []byte("cd012345678901234567890123456789"))
+	b := CombineSecrets([]byte("a"), []byte("bcd012345678901234567890123456789"))
+	if bytes.Equal(a, b) {
+		t.Fatal("CombineSecrets must not have concatenation ambiguity")
+	}
+	if bytes.Equal(a, []byte("ab")) || bytes.Equal(a, []byte("cd012345678901234567890123456789")) {
+		t.Fatal("CombineSecrets output must differ from raw inputs")
+	}
 }
 
 func TestLocalKeyLifecycleAndKeygen(t *testing.T) {

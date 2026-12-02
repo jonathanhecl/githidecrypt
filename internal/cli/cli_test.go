@@ -39,16 +39,19 @@ func TestCLIUnitFlagsAndHelp(t *testing.T) {
 
 	t.Run("mutually-exclusive-key-flags", func(t *testing.T) {
 		for _, sub := range [][]string{
-			{"init", "--password-file", "p", "--key-file", "k", "/tmp/r"},
-			{"clone", "--password-file", "p", "--key-file", "k", "/tmp/r"},
-			{"unlock", "--password-file", "p", "--key-file", "k"},
+			{"init", "--password", "--password-file", "p", "/tmp/r"},
+			{"clone", "--password", "--password-file", "p", "/tmp/r"},
+			{"unlock", "--password", "--password-file", "p"},
 			{"unlock", "--password-file", "p", "--recovery-key-file", "r"},
-			{"verify", "--password-file", "p", "--key-file", "k"},
+			{"unlock", "--password", "--recovery-key-file", "r"},
+			{"unlock", "--key-file", "k", "--recovery-key-file", "r"},
+			{"verify", "--password", "--password-file", "p"},
 			{"verify", "--key-file", "k", "--recovery-key-file", "r"},
-			{"rekey", "--password-file", "p", "--key-file", "k"},
-			{"rekey", "--new-password-file", "np", "--new-key-file", "nk"},
-			{"recovery-key", "create", "--password-file", "p", "--key-file", "k"},
-			{"mount", "--password-file", "p", "--key-file", "k", "/tmp/a", "/tmp/b"},
+			{"rekey", "--password", "--password-file", "p"},
+			{"rekey", "--new-password", "--new-password-file", "np"},
+			{"recovery-key", "create", "--password", "--password-file", "p"},
+			{"recovery-key", "revoke", "--password", "--password-file", "p"},
+			{"mount", "--password", "--password-file", "p", "/tmp/a", "/tmp/b"},
 		} {
 			var out, errBuf bytes.Buffer
 			if code := Run(sub, &out, &errBuf); code == 0 {
@@ -56,6 +59,24 @@ func TestCLIUnitFlagsAndHelp(t *testing.T) {
 			}
 			if !strings.Contains(errBuf.String(), "mutually exclusive") {
 				t.Fatalf("expected mutually exclusive error for %v, got: %s", sub, errBuf.String())
+			}
+		}
+	})
+
+	t.Run("reject-inline-password-value", func(t *testing.T) {
+		for _, sub := range [][]string{
+			{"init", "--password=mysecret", "/tmp/r"},
+			{"unlock", "--password=mysecret"},
+			{"rekey", "--new-password=mysecret"},
+			{"unlock", "--password", "mysecret"},
+			{"init", "--password", "mysecret", "/tmp/r"},
+		} {
+			var out, errBuf bytes.Buffer
+			if code := Run(sub, &out, &errBuf); code == 0 {
+				t.Fatalf("expected %v to fail on inline password value", sub)
+			}
+			if !strings.Contains(errBuf.String(), "shell history") {
+				t.Fatalf("expected shell history warning for %v, got: %s", sub, errBuf.String())
 			}
 		}
 	})
@@ -449,6 +470,160 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 		}
 		if _, _, code := runCLI(t, repoA, "unlock", "--recovery-key-file", rkFile2); code == 0 {
 			t.Fatal("expected revoked recovery key to fail")
+		}
+	})
+
+	t.Run("combined-keyfile-and-password-file-lifecycle", func(t *testing.T) {
+		tmp := t.TempDir()
+		key1 := filepath.Join(tmp, "k1.key")
+		key2 := filepath.Join(tmp, "k2.key")
+		pass1 := filepath.Join(tmp, "p1.pass")
+		pass2 := filepath.Join(tmp, "p2.pass")
+		bareRemote := filepath.Join(tmp, "remote.git")
+		repoA := filepath.Join(tmp, "repoA")
+		repoB := filepath.Join(tmp, "repoB")
+		repoC := filepath.Join(tmp, "repoC")
+
+		if _, errOut, code := runCLI(t, tmp, "keygen", "--out", key1); code != 0 {
+			t.Fatalf("keygen 1 failed: %s", errOut)
+		}
+		if _, errOut, code := runCLI(t, tmp, "keygen", "--out", key2); code != 0 {
+			t.Fatalf("keygen 2 failed: %s", errOut)
+		}
+		if err := os.WriteFile(pass1, []byte("combined-pass-one-123\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pass2, []byte("combined-pass-two-456\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// init with both --key-file and --password-file
+		if _, errOut, code := runCLI(t, repoA, "init", "--key-file", key1, "--password-file", pass1, bareRemote); code != 0 {
+			t.Fatalf("init failed: %s", errOut)
+		}
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "twofactor.txt"), []byte("requires-both-factors\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", ".")
+		runGitTest(t, repoA, "commit", "-m", "Add two-factor secret")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		// lock and verify single factors fail while combined pair succeeds
+		if _, errOut, code := runCLI(t, repoA, "lock"); code != 0 {
+			t.Fatalf("lock failed: %s", errOut)
+		}
+		if _, _, code := runCLI(t, repoA, "unlock", "--key-file", key1); code == 0 {
+			t.Fatal("expected unlock with key-file alone to fail")
+		}
+		if _, _, code := runCLI(t, repoA, "unlock", "--password-file", pass1); code == 0 {
+			t.Fatal("expected unlock with password-file alone to fail")
+		}
+		if _, errOut, code := runCLI(t, repoA, "unlock", "--key-file", key1, "--password-file", pass1); code != 0 {
+			t.Fatalf("unlock with combined pair failed: %s", errOut)
+		}
+
+		// clone and verify with combined pair
+		if _, errOut, code := runCLI(t, tmp, "clone", "--key-file", key1, "--password-file", pass1, bareRemote, repoB); code != 0 {
+			t.Fatalf("clone with combined pair failed: %s", errOut)
+		}
+		got, err := os.ReadFile(filepath.Join(repoB, "twofactor.txt"))
+		if err != nil || string(got) != "requires-both-factors\n" {
+			t.Fatalf("cloned file mismatch: got %q err=%v", string(got), err)
+		}
+		if _, errOut, code := runCLI(t, repoB, "verify", "--key-file", key1, "--password-file", pass1, "--full"); code != 0 {
+			t.Fatalf("verify --full with combined pair failed: %s", errOut)
+		}
+
+		// rekey to new combined pair
+		if _, errOut, code := runCLI(t, repoA, "rekey", "--key-file", key1, "--password-file", pass1, "--new-key-file", key2, "--new-password-file", pass2); code != 0 {
+			t.Fatalf("rekey to combined pair failed: %s", errOut)
+		}
+		if _, _, code := runCLI(t, tmp, "clone", "--key-file", key1, "--password-file", pass1, bareRemote, filepath.Join(tmp, "failOld")); code == 0 {
+			t.Fatal("expected clone with old combined pair to fail after rekey")
+		}
+		if _, errOut, code := runCLI(t, tmp, "clone", "--key-file", key2, "--password-file", pass2, bareRemote, repoC); code != 0 {
+			t.Fatalf("clone with new combined pair failed: %s", errOut)
+		}
+	})
+
+	t.Run("combined-keyfile-and-interactive-password-cross-compat", func(t *testing.T) {
+		tmp := t.TempDir()
+		key1 := filepath.Join(tmp, "k1.key")
+		key2 := filepath.Join(tmp, "k2.key")
+		passFile := filepath.Join(tmp, "p1.pass")
+		bareRemote := filepath.Join(tmp, "remote.git")
+		repoA := filepath.Join(tmp, "repoA")
+		repoB := filepath.Join(tmp, "repoB")
+
+		if _, errOut, code := runCLI(t, tmp, "keygen", "--out", key1); code != 0 {
+			t.Fatalf("keygen 1 failed: %s", errOut)
+		}
+		if _, errOut, code := runCLI(t, tmp, "keygen", "--out", key2); code != 0 {
+			t.Fatalf("keygen 2 failed: %s", errOut)
+		}
+		const pw1 = "interactive-two-factor-pass1"
+		const pw2 = "interactive-two-factor-pass2"
+		if err := os.WriteFile(passFile, []byte(pw1+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		prevReader := interactivePasswordReader
+		t.Cleanup(func() { interactivePasswordReader = prevReader })
+
+		currentPW := pw1
+		interactivePasswordReader = func(prompt string, confirm bool, minLen int) ([]byte, error) {
+			return []byte(currentPW), nil
+		}
+
+		if _, errOut, code := runCLI(t, repoA, "init", "--key-file", key1, "--password", bareRemote); code != 0 {
+			t.Fatalf("init --key-file --password failed: %s", errOut)
+		}
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "secret.txt"), []byte("cross-compat\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", ".")
+		runGitTest(t, repoA, "commit", "-m", "Interactive combined commit")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		// Clone using --password-file with the exact same password -> cross-compatible!
+		if _, errOut, code := runCLI(t, tmp, "clone", "--key-file", key1, "--password-file", passFile, bareRemote, repoB); code != 0 {
+			t.Fatalf("clone with --password-file after interactive init failed: %s", errOut)
+		}
+
+		// Lock and unlock using interactive --password + --key-file
+		if _, errOut, code := runCLI(t, repoA, "lock"); code != 0 {
+			t.Fatalf("lock failed: %s", errOut)
+		}
+		if _, errOut, code := runCLI(t, repoA, "unlock", "--key-file", key1, "--password"); code != 0 {
+			t.Fatalf("unlock --key-file --password failed: %s", errOut)
+		}
+
+		// Rekey to new keyfile + interactive --new-password
+		currentPW = pw2
+		if _, errOut, code := runCLI(t, repoA, "rekey", "--new-key-file", key2, "--new-password"); code != 0 {
+			t.Fatalf("rekey --new-key-file --new-password failed: %s", errOut)
+		}
+		if _, errOut, code := runCLI(t, repoA, "lock"); code != 0 {
+			t.Fatalf("lock 2 failed: %s", errOut)
+		}
+		if _, errOut, code := runCLI(t, repoA, "unlock", "--key-file", key2, "--password"); code != 0 {
+			t.Fatalf("unlock after rekey failed: %s", errOut)
 		}
 	})
 }

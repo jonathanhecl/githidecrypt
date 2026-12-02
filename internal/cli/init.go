@@ -16,13 +16,17 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	branch := fs.String("branch", vault.DefaultVaultBranch, "Opaque remote vault branch name")
 	passwordFile := fs.String("password-file", "", "Read passphrase from file")
 	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file")
+	askPassword := fs.Bool("password", false, "Prompt interactively for passphrase at runtime (can be combined with --key-file)")
 	force := fs.Bool("force", false, "Re-initialize local key even if remote vault already exists")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
-	if *passwordFile != "" && *keyFile != "" {
-		return crypto.ErrConflictingKeySources
+	if err := validateSecretFlags(*passwordFile, *keyFile, "", *askPassword); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
+		return unexpectedArgsError(*askPassword, "usage: githidecrypt init [options] [remote-url]")
 	}
 
 	gitDir, err := gitexec.GitDir(".")
@@ -67,7 +71,7 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("remote %s already contains a githidecrypt vault (use 'githidecrypt unlock' or 'githidecrypt clone', or pass --force)", cleanURL)
 	}
 
-	secret, err := readSecretForCommand(*passwordFile, *keyFile, true, "Enter new githidecrypt passphrase (min 12 chars): ")
+	secret, err := readSecretForCommand(*passwordFile, *keyFile, *askPassword, true, "Enter new githidecrypt passphrase (min 12 chars): ")
 	if err != nil {
 		return err
 	}

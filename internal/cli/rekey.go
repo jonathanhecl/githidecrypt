@@ -15,19 +15,24 @@ func runRekey(args []string, stdout, stderr io.Writer) error {
 	remoteName := fs.String("remote", "origin", "Git remote name")
 	passwordFile := fs.String("password-file", "", "Read current passphrase from file")
 	keyFile := fs.String("key-file", "", "Read current 32+ byte binary key from file")
+	askPassword := fs.Bool("password", false, "Prompt interactively for current passphrase at runtime (can be combined with --key-file)")
 	recoveryKeyFile := fs.String("recovery-key-file", "", "Read current recovery key (GHC1-...) from file")
 	newPasswordFile := fs.String("new-password-file", "", "Read new passphrase from file")
 	newKeyFile := fs.String("new-key-file", "", "Read new 32+ byte binary key from file")
+	newAskPassword := fs.Bool("new-password", false, "Prompt interactively for new passphrase at runtime (can be combined with --new-key-file)")
 	purgeHistory := fs.Bool("purge-history", false, "Force-push a single orphan commit so old encrypted vault history is orphaned")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
-	if err := validateSecretFlags(*passwordFile, *keyFile, *recoveryKeyFile); err != nil {
+	if err := validateSecretFlags(*passwordFile, *keyFile, *recoveryKeyFile, *askPassword); err != nil {
 		return err
 	}
-	if *newPasswordFile != "" && *newKeyFile != "" {
-		return fmt.Errorf("flags --new-password-file and --new-key-file are mutually exclusive")
+	if *newAskPassword && *newPasswordFile != "" {
+		return fmt.Errorf("flags --new-password and --new-password-file are mutually exclusive")
+	}
+	if fs.NArg() > 0 {
+		return unexpectedArgsError(*askPassword || *newAskPassword, "usage: githidecrypt rekey [options]")
 	}
 
 	ctx, err := resolveRemoteContext(".", *remoteName)
@@ -42,7 +47,7 @@ func runRekey(args []string, stdout, stderr io.Writer) error {
 	}
 
 	var oldKS *crypto.KeySet
-	hasExplicitOld := *passwordFile != "" || *keyFile != "" || *recoveryKeyFile != ""
+	hasExplicitOld := *passwordFile != "" || *keyFile != "" || *recoveryKeyFile != "" || *askPassword
 	if !snap.Empty {
 		if !hasExplicitOld {
 			if rec, loadErr := crypto.LoadLocalKey(ctx.GitDir, *remoteName); loadErr == nil {
@@ -65,6 +70,7 @@ func runRekey(args []string, stdout, stderr io.Writer) error {
 				*passwordFile,
 				*keyFile,
 				*recoveryKeyFile,
+				*askPassword,
 				fmt.Sprintf("Enter CURRENT githidecrypt passphrase for %s: ", *remoteName),
 			)
 			if err != nil {
@@ -78,13 +84,15 @@ func runRekey(args []string, stdout, stderr io.Writer) error {
 	}
 
 	newSecret, err := crypto.ReadSecret(crypto.KeySource{
-		PasswordFile: *newPasswordFile,
-		KeyFile:      *newKeyFile,
-		Interactive:  true,
-		Confirm:      true,
-		MinLen:       crypto.MinInteractivePasswordLen,
-		NoEnv:        true,
-		Prompt:       "Enter NEW githidecrypt passphrase (min 12 chars): ",
+		PasswordFile:     *newPasswordFile,
+		KeyFile:          *newKeyFile,
+		AskPassword:      *newAskPassword,
+		Interactive:      true,
+		Confirm:          true,
+		MinLen:           crypto.MinInteractivePasswordLen,
+		NoEnv:            true,
+		Prompt:           "Enter NEW githidecrypt passphrase (min 12 chars): ",
+		ReadPasswordFunc: interactivePasswordReader,
 	})
 	if err != nil {
 		return err

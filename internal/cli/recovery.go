@@ -33,14 +33,18 @@ func runRecoveryKeyCreate(args []string, stdout, stderr io.Writer) error {
 	force := fs.Bool("force", false, "Overwrite existing output file")
 	passwordFile := fs.String("password-file", "", "Read passphrase from file if local key is locked")
 	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file if local key is locked")
-	if err := fs.Parse(args); err != nil {
+	askPassword := fs.Bool("password", false, "Prompt interactively for passphrase at runtime (can be combined with --key-file)")
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if err := validateSecretFlags(*passwordFile, *keyFile, ""); err != nil {
+	if err := validateSecretFlags(*passwordFile, *keyFile, "", *askPassword); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return unexpectedArgsError(*askPassword, "usage: githidecrypt recovery-key create [options]")
 	}
 
-	ctx, store, snap, rec, mk, ks, err := loadRemoteMasterAndKeys(*remoteName, *passwordFile, *keyFile)
+	ctx, store, snap, rec, mk, ks, err := loadRemoteMasterAndKeys(*remoteName, *passwordFile, *keyFile, *askPassword)
 	if err != nil {
 		return err
 	}
@@ -93,14 +97,18 @@ func runRecoveryKeyRevoke(args []string, stdout, stderr io.Writer) error {
 	remoteName := fs.String("remote", "origin", "Git remote name")
 	passwordFile := fs.String("password-file", "", "Read passphrase from file if local key is locked")
 	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file if local key is locked")
-	if err := fs.Parse(args); err != nil {
+	askPassword := fs.Bool("password", false, "Prompt interactively for passphrase at runtime (can be combined with --key-file)")
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if err := validateSecretFlags(*passwordFile, *keyFile, ""); err != nil {
+	if err := validateSecretFlags(*passwordFile, *keyFile, "", *askPassword); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return unexpectedArgsError(*askPassword, "usage: githidecrypt recovery-key revoke [options]")
 	}
 
-	ctx, store, snap, rec, mk, ks, err := loadRemoteMasterAndKeys(*remoteName, *passwordFile, *keyFile)
+	ctx, store, snap, rec, mk, ks, err := loadRemoteMasterAndKeys(*remoteName, *passwordFile, *keyFile, *askPassword)
 	if err != nil {
 		return err
 	}
@@ -127,7 +135,7 @@ func runRecoveryKeyRevoke(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func loadRemoteMasterAndKeys(remoteName, passwordFile, keyFile string) (*remoteContext, *vault.Store, *vault.RemoteSnapshot, *crypto.LocalKeyRecord, []byte, *crypto.KeySet, error) {
+func loadRemoteMasterAndKeys(remoteName, passwordFile, keyFile string, askPassword bool) (*remoteContext, *vault.Store, *vault.RemoteSnapshot, *crypto.LocalKeyRecord, []byte, *crypto.KeySet, error) {
 	ctx, err := resolveRemoteContext(".", remoteName)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, err
@@ -138,7 +146,7 @@ func loadRemoteMasterAndKeys(remoteName, passwordFile, keyFile string) (*remoteC
 		return nil, nil, nil, nil, nil, nil, err
 	}
 
-	if passwordFile == "" && keyFile == "" {
+	if passwordFile == "" && keyFile == "" && !askPassword {
 		rec, loadErr := crypto.LoadLocalKey(ctx.GitDir, remoteName)
 		if loadErr == nil {
 			mk, err := rec.MasterKeyBytes()
@@ -166,7 +174,7 @@ func loadRemoteMasterAndKeys(remoteName, passwordFile, keyFile string) (*remoteC
 	if snap.Empty {
 		return nil, nil, nil, nil, nil, nil, fmt.Errorf("remote %q is locked and has no vault yet (run 'githidecrypt init' first)", remoteName)
 	}
-	mk, ks, err := unlockKeySetFromHeader(snap.Header, passwordFile, keyFile, "", fmt.Sprintf("Enter githidecrypt passphrase for %s: ", remoteName))
+	mk, ks, err := unlockKeySetFromHeader(snap.Header, passwordFile, keyFile, "", askPassword, fmt.Sprintf("Enter githidecrypt passphrase for %s: ", remoteName))
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, err
 	}

@@ -356,6 +356,84 @@ func TestEndToEndGitRemoteHelper(t *testing.T) {
 			t.Fatalf("sha256 main OID mismatch: got %s want %s", got, want)
 		}
 	})
+
+	t.Run("combined-keyfile-and-password-file-env-clone", func(t *testing.T) {
+		tmp := t.TempDir()
+		repoA := filepath.Join(tmp, "repoA")
+		repoB := filepath.Join(tmp, "repoB")
+		bareRemote := filepath.Join(tmp, "remote-combined.git")
+		keyFile := filepath.Join(tmp, "vault.key")
+		passFile := filepath.Join(tmp, "vault.pass")
+		if err := crypto.GenerateKeyFile(keyFile, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(passFile, []byte("remote-combined-passphrase\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := gitexec.InitRepo(repoA, "sha1", "main", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+
+		gitDirA, err := gitexec.GitDir(repoA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secret, err := crypto.ReadSecret(crypto.KeySource{KeyFile: keyFile, PasswordFile: passFile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := crypto.Argon2Params{Salt: bytes.Repeat([]byte{0x77}, 32), Time: 1, Memory: 16 * 1024, Threads: 1, KeyLen: 32}
+		mk, err := crypto.DeriveMasterKey(secret, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ks, err := crypto.DeriveKeySet(mk, params.Salt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hdr, err := vault.NewHeader(ks, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := crypto.NewLocalKeyRecord(mk, params, hdr.KeyCheck)
+		if err != nil {
+			t.Fatal(err)
+		}
+		crypto.ZeroBytes(secret)
+		crypto.ZeroBytes(mk)
+		ks.Zero()
+		if err := crypto.SaveLocalKey(gitDirA, "origin", rec); err != nil {
+			t.Fatal(err)
+		}
+
+		runGitCmd(t, repoA, []string{pathEnv}, "config", "user.name", "Alice")
+		runGitCmd(t, repoA, []string{pathEnv}, "config", "user.email", "alice@example.com")
+		runGitCmd(t, repoA, []string{pathEnv}, "remote", "add", "origin", "githidecrypt::"+bareRemote)
+		if err := os.WriteFile(filepath.Join(repoA, "combined.txt"), []byte("both env vars required\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmd(t, repoA, []string{pathEnv}, "add", ".")
+		runGitCmd(t, repoA, []string{pathEnv}, "commit", "-m", "Combined env test")
+		runGitCmd(t, repoA, []string{pathEnv}, "push", "origin", "main")
+
+		// Clone with keyfile alone must fail.
+		failCmd := exec.Command("git", "clone", "githidecrypt::"+bareRemote, filepath.Join(tmp, "failOnlyKey"))
+		failCmd.Dir = tmp
+		failCmd.Env = gitexec.SanitizedEnv(pathEnv, crypto.EnvKeyFile+"="+keyFile)
+		if out, err := failCmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected clone with only keyfile to fail, output:\n%s", string(out))
+		}
+
+		// Clone with both env vars succeeds.
+		runGitCmd(t, tmp, []string{pathEnv, crypto.EnvKeyFile + "=" + keyFile, crypto.EnvPasswordFile + "=" + passFile}, "clone", "githidecrypt::"+bareRemote, repoB)
+		got, err := os.ReadFile(filepath.Join(repoB, "combined.txt"))
+		if err != nil || string(got) != "both env vars required\n" {
+			t.Fatalf("cloned combined.txt mismatch: got %q err=%v", string(got), err)
+		}
+	})
 }
 
 func runGitCmd(t *testing.T, dir string, extraEnv []string, args ...string) string {
