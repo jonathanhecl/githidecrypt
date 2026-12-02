@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -565,5 +566,126 @@ func TestRecoverySlotLifecycle(t *testing.T) {
 	parsed.ClearRecoverySlot()
 	if _, err := parsed.RecoverMasterKey(rk1); !errors.Is(err, ErrWrongKey) {
 		t.Fatalf("expected ErrWrongKey after ClearRecoverySlot, got %v", err)
+	}
+}
+
+func TestStoreParallelVerifyAndRekey(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping parallel verify/rekey integration test in -short mode")
+	}
+
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "repo")
+	bareRemote := filepath.Join(tmp, "remote.git")
+	if err := gitexec.InitRepo(localDir, "sha1", "main", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+		t.Fatal(err)
+	}
+
+	runCmd(t, localDir, "config", "user.name", "Alice")
+	runCmd(t, localDir, "config", "user.email", "alice@example.com")
+
+	// Create 30 files across 3 subdirectories and multiple commits so worker pools run concurrently.
+	for i := 0; i < 30; i++ {
+		subDir := filepath.Join(localDir, fmt.Sprintf("pkg%d", i%3))
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		filePath := filepath.Join(subDir, fmt.Sprintf("file_%02d.txt", i))
+		if err := os.WriteFile(filePath, []byte(fmt.Sprintf("confidential-payload-%02d", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if i == 14 || i == 29 {
+			runCmd(t, localDir, "add", ".")
+			runCmd(t, localDir, "commit", "-m", fmt.Sprintf("Batch commit %d", i))
+		}
+	}
+
+	gitDir, err := gitexec.GitDir(localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks1, _, rec1 := testKeySetWithSalt(t, "parallel-key-one", 0x51)
+	defer ks1.Zero()
+	ks2, params2, _ := testKeySetWithSalt(t, "parallel-key-two", 0x52)
+	defer ks2.Zero()
+
+	store := NewStore(gitDir, bareRemote, DefaultVaultBranch)
+	if _, err := store.PushRefs(gitDir, ks1, rec1, []PushSpec{{Src: "refs/heads/main", Dst: "refs/heads/main"}}); err != nil {
+		t.Fatalf("PushRefs: %v", err)
+	}
+
+	snap1, err := store.Sync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastDone := 0
+	vRep, err := store.VerifyFull(snap1, ks1, func(done, total int) {
+		if done != lastDone+1 || done > total {
+			t.Fatalf("expected strictly monotonic progress, got done=%d last=%d total=%d", done, lastDone, total)
+		}
+		lastDone = done
+	})
+	if err != nil {
+		t.Fatalf("VerifyFull parallel: %v", err)
+	}
+	if lastDone != vRep.ObjectCount || vRep.ReachableObjects != vRep.ObjectCount {
+		t.Fatalf("unexpected VerifyReport: %+v lastDone=%d", vRep, lastDone)
+	}
+
+	lastRekey := 0
+	rRep, err := store.Rekey(ks1, ks2, params2, RekeyOptions{
+		Progress: func(done, total int) {
+			if done != lastRekey+1 || done > total {
+				t.Fatalf("expected strictly monotonic rekey progress, got done=%d last=%d total=%d", done, lastRekey, total)
+			}
+			lastRekey = done
+		},
+	})
+	if err != nil {
+		t.Fatalf("Rekey parallel: %v", err)
+	}
+	if lastRekey != vRep.ObjectCount || rRep.ObjectCount != vRep.ObjectCount {
+		t.Fatalf("unexpected RekeyReport: %+v lastRekey=%d", rRep, lastRekey)
+	}
+
+	snap2, err := store.Sync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadState(snap2, ks1); !errors.Is(err, ErrWrongKey) {
+		t.Fatalf("expected old key to fail after parallel rekey, got %v", err)
+	}
+	if vRep2, err := store.VerifyFull(snap2, ks2, nil); err != nil || vRep2.ObjectCount != vRep.ObjectCount {
+		t.Fatalf("VerifyFull after parallel rekey failed: %+v err=%v", vRep2, err)
+	}
+
+	// Corrupt 1 encrypted object out of 30+ and verify parallel cancellation works cleanly.
+	var targetPath string
+	for p := range snap2.Tree {
+		if strings.HasPrefix(p, "objects/") {
+			targetPath = p
+			break
+		}
+	}
+	origBytes, err := gitexecLsBlob(t, bareRemote, snap2.Tree[targetPath])
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupted := append([]byte(nil), origBytes...)
+	corrupted[len(corrupted)-1] ^= 0xff
+	if _, err := gitexec.FastImportCommit(bareRemote, DefaultVaultBranch, snap2.TipOID, []gitexec.FastImportFile{
+		{Path: targetPath, Data: corrupted},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snapCorrupted, err := store.Sync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.VerifyFull(snapCorrupted, ks2, nil); err == nil {
+		t.Fatal("expected parallel VerifyFull to fail on corrupted object")
 	}
 }

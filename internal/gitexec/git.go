@@ -373,6 +373,9 @@ func CatFileBatch(gitDir string, oids []string, fn func(RawObject) error) error 
 
 	if callbackErr != nil {
 		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		_ = cmd.Wait()
 		return callbackErr
 	}
@@ -491,30 +494,129 @@ func shadowPush(shadowDir, remoteURL, branch string, force bool) error {
 	return nil
 }
 
+// FastImportSession streams file writes and deletions into a single git fast-import process.
+type FastImportSession struct {
+	shadowDir string
+	branch    string
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	bw        *bufio.Writer
+	stderr    bytes.Buffer
+	closed    bool
+}
+
+// StartFastImportCommit opens a streaming git fast-import commit on refs/heads/<branch>.
+func StartFastImportCommit(shadowDir, branch, parentOID string) (*FastImportSession, error) {
+	cmd := exec.Command("git", "--git-dir="+shadowDir, "fast-import", "--force", "--quiet")
+	cmd.Env = SanitizedEnv()
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("git fast-import pipe: %w", err)
+	}
+	sess := &FastImportSession{
+		shadowDir: shadowDir,
+		branch:    branch,
+		cmd:       cmd,
+		stdin:     stdin,
+		bw:        bufio.NewWriterSize(stdin, 256*1024),
+	}
+	cmd.Stderr = &sess.stderr
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("git fast-import start: %w", err)
+	}
+
+	_, _ = fmt.Fprintf(sess.bw, "commit refs/heads/%s\n", branch)
+	_, _ = sess.bw.WriteString("author githidecrypt <noreply@githidecrypt.local> 0 +0000\n")
+	_, _ = sess.bw.WriteString("committer githidecrypt <noreply@githidecrypt.local> 0 +0000\n")
+	_, _ = sess.bw.WriteString("data 4\nsync\n")
+	if parentOID != "" {
+		_, _ = fmt.Fprintf(sess.bw, "from %s\n", parentOID)
+	}
+	return sess, nil
+}
+
+// Delete records a file deletion in the active fast-import commit.
+func (s *FastImportSession) Delete(path string) error {
+	_, err := fmt.Fprintf(s.bw, "D %s\n", filepath.ToSlash(path))
+	return err
+}
+
+// WriteFile streams a file entry into the active fast-import commit.
+func (s *FastImportSession) WriteFile(path string, data []byte) error {
+	if _, err := fmt.Fprintf(s.bw, "M 100644 inline %s\ndata %d\n", filepath.ToSlash(path), len(data)); err != nil {
+		return err
+	}
+	if _, err := s.bw.Write(data); err != nil {
+		return err
+	}
+	return s.bw.WriteByte('\n')
+}
+
+// Close finalizes the fast-import commit, waits for git fast-import, and returns the new commit OID.
+func (s *FastImportSession) Close() (string, error) {
+	if s.closed {
+		return "", errors.New("gitexec: fast-import session already closed")
+	}
+	s.closed = true
+
+	if _, err := s.bw.WriteString("done\n"); err != nil {
+		_ = s.stdin.Close()
+		_ = s.cmd.Wait()
+		return "", err
+	}
+	if err := s.bw.Flush(); err != nil {
+		_ = s.stdin.Close()
+		_ = s.cmd.Wait()
+		return "", err
+	}
+	if err := s.stdin.Close(); err != nil {
+		_ = s.cmd.Wait()
+		return "", err
+	}
+	if err := s.cmd.Wait(); err != nil {
+		msg := strings.TrimSpace(s.stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", fmt.Errorf("git fast-import: %s", msg)
+	}
+	return RevParse(s.shadowDir, "refs/heads/"+s.branch)
+}
+
+// Abort terminates an unfinished fast-import session without committing.
+func (s *FastImportSession) Abort() {
+	if s == nil || s.closed {
+		return
+	}
+	s.closed = true
+	_ = s.stdin.Close()
+	if s.cmd.Process != nil {
+		_ = s.cmd.Process.Kill()
+	}
+	_ = s.cmd.Wait()
+}
+
 // FastImportCommit writes files and deletions as a neutral commit onto refs/heads/<branch>
 // in shadowDir and returns the resulting commit OID.
 func FastImportCommit(shadowDir, branch, parentOID string, files []FastImportFile, deletions []string) (string, error) {
-	var stream bytes.Buffer
-	fmt.Fprintf(&stream, "commit refs/heads/%s\n", branch)
-	stream.WriteString("author githidecrypt <noreply@githidecrypt.local> 0 +0000\n")
-	stream.WriteString("committer githidecrypt <noreply@githidecrypt.local> 0 +0000\n")
-	stream.WriteString("data 4\nsync\n")
-	if parentOID != "" {
-		fmt.Fprintf(&stream, "from %s\n", parentOID)
-	}
-	for _, del := range deletions {
-		fmt.Fprintf(&stream, "D %s\n", filepath.ToSlash(del))
-	}
-	for _, f := range files {
-		fmt.Fprintf(&stream, "M 100644 inline %s\n", filepath.ToSlash(f.Path))
-		fmt.Fprintf(&stream, "data %d\n", len(f.Data))
-		stream.Write(f.Data)
-		stream.WriteByte('\n')
-	}
-	stream.WriteString("done\n")
-
-	if _, err := runGit("", shadowDir, &stream, "fast-import", "--force", "--quiet"); err != nil {
+	sess, err := StartFastImportCommit(shadowDir, branch, parentOID)
+	if err != nil {
 		return "", err
 	}
-	return RevParse(shadowDir, "refs/heads/"+branch)
+	defer sess.Abort()
+
+	for _, del := range deletions {
+		if err := sess.Delete(del); err != nil {
+			return "", err
+		}
+	}
+	for _, f := range files {
+		if err := sess.WriteFile(f.Path, f.Data); err != nil {
+			return "", err
+		}
+	}
+	return sess.Close()
 }

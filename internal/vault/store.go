@@ -1,14 +1,17 @@
 package vault
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/jonathanhecl/githidecrypt/internal/crypto"
 	"github.com/jonathanhecl/githidecrypt/internal/gitexec"
@@ -505,6 +508,130 @@ func (s *Store) VerifyQuick(snap *RemoteSnapshot, ks *crypto.KeySet) (*VerifyRep
 	}, nil
 }
 
+func defaultWorkerCount() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 1 {
+		return 1
+	}
+	if n > 16 {
+		return 16
+	}
+	return n
+}
+
+var errPipelineCancelled = errors.New("vault: pipeline cancelled")
+
+func streamProcessObjects[R any](
+	shadowDir string,
+	items []vaultObjectItem,
+	progress ProgressFunc,
+	process func(vaultObjectItem, []byte) (R, error),
+	collect func(R) error,
+) error {
+	if len(items) == 0 {
+		return nil
+	}
+
+	type job struct {
+		item    vaultObjectItem
+		content []byte
+	}
+	type result struct {
+		val R
+		err error
+	}
+
+	workers := defaultWorkerCount()
+	if workers > len(items) {
+		workers = len(items)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	jobs := make(chan job, workers*2)
+	results := make(chan result, workers*2)
+	prodErrCh := make(chan error, 1)
+
+	blobOIDs := make([]string, len(items))
+	for i, it := range items {
+		blobOIDs[i] = it.blobOID
+	}
+
+	// Producer: stream encrypted blobs from a single git cat-file --batch process.
+	go func() {
+		defer close(jobs)
+		idx := 0
+		err := gitexec.CatFileBatch(shadowDir, blobOIDs, func(blob gitexec.RawObject) error {
+			it := items[idx]
+			idx++
+			select {
+			case jobs <- job{item: it, content: blob.Content}:
+				return nil
+			case <-ctx.Done():
+				return errPipelineCancelled
+			}
+		})
+		if errors.Is(err, errPipelineCancelled) {
+			err = nil
+		}
+		prodErrCh <- err
+	}()
+
+	// Workers: decrypt, verify, and optionally re-encrypt in parallel.
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				val, err := process(j.item, j.content)
+				select {
+				case results <- result{val: val, err: err}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var firstErr error
+	done := 0
+	for res := range results {
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+				cancel()
+			}
+			continue
+		}
+		if firstErr != nil {
+			continue
+		}
+		if err := collect(res.val); err != nil {
+			firstErr = err
+			cancel()
+			continue
+		}
+		done++
+		if progress != nil {
+			progress(done, len(items))
+		}
+	}
+
+	if prodErr := <-prodErrCh; prodErr != nil && firstErr == nil {
+		return prodErr
+	}
+	return firstErr
+}
+
 // VerifyFull decrypts and authenticates every object in objects/, verifies its Git OID
 // matches its opaque ID path, and walks the full dependency graph from every ref.
 func (s *Store) VerifyFull(snap *RemoteSnapshot, ks *crypto.KeySet, progress ProgressFunc) (*VerifyReport, error) {
@@ -520,31 +647,31 @@ func (s *Store) VerifyFull(snap *RemoteSnapshot, ks *crypto.KeySet, progress Pro
 	items := collectVaultObjectItems(snap.Tree)
 	oidToDeps := make(map[string][]string, len(items))
 
-	if len(items) > 0 {
-		blobOIDs := make([]string, len(items))
-		for i, it := range items {
-			blobOIDs[i] = it.blobOID
-		}
-		idx := 0
-		if err := gitexec.CatFileBatch(s.ShadowDir, blobOIDs, func(blob gitexec.RawObject) error {
-			it := items[idx]
-			idx++
-			rawObj, err := DecryptAndVerifyObjectByOpaqueID(ks, it.opaqueID, state.ObjectFormat, blob.Content)
+	type verifiedObj struct {
+		oid  string
+		deps []string
+	}
+	if err := streamProcessObjects(
+		s.ShadowDir,
+		items,
+		progress,
+		func(it vaultObjectItem, content []byte) (verifiedObj, error) {
+			rawObj, err := DecryptAndVerifyObjectByOpaqueID(ks, it.opaqueID, state.ObjectFormat, content)
 			if err != nil {
-				return fmt.Errorf("vault: integrity check failed at %s: %w", it.path, err)
+				return verifiedObj{}, fmt.Errorf("vault: integrity check failed at %s: %w", it.path, err)
 			}
 			deps, err := gitexec.ParseObjectDependencies(rawObj.Type, rawObj.Content, hashLenBytes)
 			if err != nil {
-				return fmt.Errorf("vault: parse dependencies at %s (%s): %w", it.path, rawObj.OID, err)
+				return verifiedObj{}, fmt.Errorf("vault: parse dependencies at %s (%s): %w", it.path, rawObj.OID, err)
 			}
-			oidToDeps[rawObj.OID] = deps
-			if progress != nil {
-				progress(idx, len(items))
-			}
+			return verifiedObj{oid: rawObj.OID, deps: deps}, nil
+		},
+		func(v verifiedObj) error {
+			oidToDeps[v.oid] = v.deps
 			return nil
-		}); err != nil {
-			return nil, err
-		}
+		},
+	); err != nil {
+		return nil, err
 	}
 
 	// Verify reachability graph from every ref in refs.enc.
@@ -606,35 +733,48 @@ func (s *Store) Rekey(oldKS, newKS *crypto.KeySet, newParams crypto.Argon2Params
 	hadRecovery := snap.Header.RecoverySlot != nil
 	items := collectVaultObjectItems(snap.Tree)
 
-	files := make([]gitexec.FastImportFile, 0, len(items)+2)
-	newPathSet := make(map[string]bool, len(items))
+	parentOID := snap.TipOID
+	if opts.PurgeHistory {
+		parentOID = ""
+	}
+	fi, err := gitexec.StartFastImportCommit(s.ShadowDir, s.VaultBranch, parentOID)
+	if err != nil {
+		return nil, err
+	}
+	defer fi.Abort()
 
-	if len(items) > 0 {
-		blobOIDs := make([]string, len(items))
-		for i, it := range items {
-			blobOIDs[i] = it.blobOID
+	if !opts.PurgeHistory {
+		for _, it := range items {
+			if err := fi.Delete(it.path); err != nil {
+				return nil, err
+			}
 		}
-		idx := 0
-		if err := gitexec.CatFileBatch(s.ShadowDir, blobOIDs, func(blob gitexec.RawObject) error {
-			it := items[idx]
-			idx++
-			rawObj, err := DecryptAndVerifyObjectByOpaqueID(oldKS, it.opaqueID, state.ObjectFormat, blob.Content)
+	}
+
+	type rekeyedObj struct {
+		newPath string
+		data    []byte
+	}
+	if err := streamProcessObjects(
+		s.ShadowDir,
+		items,
+		opts.Progress,
+		func(it vaultObjectItem, content []byte) (rekeyedObj, error) {
+			rawObj, err := DecryptAndVerifyObjectByOpaqueID(oldKS, it.opaqueID, state.ObjectFormat, content)
 			if err != nil {
-				return fmt.Errorf("vault: rekey decrypt %s: %w", it.path, err)
+				return rekeyedObj{}, fmt.Errorf("vault: rekey decrypt %s: %w", it.path, err)
 			}
 			_, newPath, newCiphertext, err := EncryptObject(newKS, rawObj)
 			if err != nil {
-				return err
+				return rekeyedObj{}, err
 			}
-			files = append(files, gitexec.FastImportFile{Path: newPath, Data: newCiphertext})
-			newPathSet[newPath] = true
-			if opts.Progress != nil {
-				opts.Progress(idx, len(items))
-			}
-			return nil
-		}); err != nil {
-			return nil, err
-		}
+			return rekeyedObj{newPath: newPath, data: newCiphertext}, nil
+		},
+		func(r rekeyedObj) error {
+			return fi.WriteFile(r.newPath, r.data)
+		},
+	); err != nil {
+		return nil, err
 	}
 
 	newHeader, err := NewHeader(newKS, newParams)
@@ -649,28 +789,21 @@ func (s *Store) Rekey(oldKS, newKS *crypto.KeySet, newParams crypto.Argon2Params
 	if err != nil {
 		return nil, err
 	}
-	files = append(files,
-		gitexec.FastImportFile{Path: HeaderFile, Data: headerBytes},
-		gitexec.FastImportFile{Path: RefsFile, Data: refsCiphertext},
-	)
+	if err := fi.WriteFile(HeaderFile, headerBytes); err != nil {
+		return nil, err
+	}
+	if err := fi.WriteFile(RefsFile, refsCiphertext); err != nil {
+		return nil, err
+	}
+	if _, err := fi.Close(); err != nil {
+		return nil, err
+	}
 
 	if opts.PurgeHistory {
-		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, "", files, nil); err != nil {
-			return nil, err
-		}
 		if err := gitexec.ShadowPushForce(s.ShadowDir, s.RemoteURL, s.VaultBranch); err != nil {
 			return nil, err
 		}
 	} else {
-		var deletions []string
-		for _, it := range items {
-			if !newPathSet[it.path] {
-				deletions = append(deletions, it.path)
-			}
-		}
-		if _, err := gitexec.FastImportCommit(s.ShadowDir, s.VaultBranch, snap.TipOID, files, deletions); err != nil {
-			return nil, err
-		}
 		if err := gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch); err != nil {
 			return nil, err
 		}
