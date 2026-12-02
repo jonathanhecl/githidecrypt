@@ -2,7 +2,7 @@ BIN_DIR := bin
 CGO_ENABLED := 0
 export CGO_ENABLED
 
-.PHONY: all build build-linux install test vet clean
+.PHONY: all build build-linux install test bench vet clean
 
 all: build
 
@@ -23,6 +23,9 @@ install:
 
 test:
 	go test -race ./...
+
+bench:
+	go test -run=^$$ -bench=. -benchmem ./internal/crypto/...
 
 vet:
 	go vet ./...
