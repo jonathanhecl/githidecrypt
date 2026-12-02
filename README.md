@@ -20,9 +20,9 @@
   <a href="#at-a-glance--local-vs-remote">Local vs. Remote</a> •
   <a href="#quick-start--installation">Quick Start</a> •
   <a href="#transparent-git-usage-no-fuse-required">No-FUSE Flow</a> •
-  <a href="#architecture-model-1-encrypted-object-vault">Architecture</a> •
+  <a href="#architecture-encrypted-object-vault">Architecture</a> •
   <a href="#cryptographic-design">Cryptography</a> •
-  <a href="#operations-rekey-verify--recovery">Operations</a> •
+  <a href="#operations-rekey-verify-recovery--ai-agents">Operations</a> •
   <a href="#benchmarks--performance">Benchmarks</a> •
   <a href="#cli-reference">CLI</a>
 </p>
@@ -91,7 +91,7 @@ opaque-remote.git/  (branch: main ONLY)
 
 | Capability | Details |
 |---|---|
-| **Zero-Leakage Model 1 Vault** | Encrypts every `blob`, `tree`, `commit`, and `tag` individually plus `refs.enc`, hiding folder structure, commit graphs, authors, and branch names. |
+| **Zero-Leakage Encrypted Vault** | Encrypts every `blob`, `tree`, `commit`, and `tag` individually plus `refs.enc`, hiding folder structure, commit graphs, authors, and branch names. |
 | **100% Transparent Native Git** | Powered by `git-remote-githidecrypt`. Use `git add`, `git commit`, `git push`, `git pull`, `git clone`, and tags with **no FUSE mount required**. |
 | **Built for AI Agents & Automation** | Local `0600` key caching in `.git/githidecrypt/` lets coding agents run normal Git commands without passphrase prompts or wrapper scripts. |
 | **Pure Go Static Binaries** | Built with `CGO_ENABLED=0`. Cross-compiles cleanly to static Linux (`amd64` / `arm64`) and macOS binaries with zero C library dependencies. |
@@ -185,9 +185,9 @@ sequenceDiagram
 
 ---
 
-## Architecture (Model 1: Encrypted Object Vault)
+## Architecture (Encrypted Object Vault)
 
-Instead of exposing plaintext directory trees or commit history graphs, `githidecrypt` encapsulates the entire repository inside a **Model 1 Encrypted Object Vault** stored on a single neutral remote branch (`main` by default).
+Instead of exposing plaintext directory trees or commit history graphs, `githidecrypt` encapsulates the entire repository inside an **Encrypted Object Vault** stored on a single neutral remote branch (`main` by default).
 
 ```mermaid
 flowchart LR
@@ -465,7 +465,7 @@ For large vaults, `verify --full` and `rekey` stream objects out of a single `gi
 
 ## How `githidecrypt` Compares
 
-| Feature | `githidecrypt` (Model 1) | `git-crypt` | `git-remote-gcrypt` |
+| Feature | `githidecrypt` | `git-crypt` | `git-remote-gcrypt` |
 |---|---|---|---|
 | **Encrypts file contents** | ✅ XChaCha20-Poly1305 | ✅ AES-256-CTR/GCM | ✅ GPG / symmetric |
 | **Encrypts filenames & folder trees** | ✅ Completely hidden | ❌ Visible in repo tree | ✅ Hidden |
