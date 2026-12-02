@@ -1,0 +1,108 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+
+	"github.com/jonathanhecl/githidecrypt/internal/crypto"
+	"github.com/jonathanhecl/githidecrypt/internal/gitexec"
+	"github.com/jonathanhecl/githidecrypt/internal/remote"
+	"github.com/jonathanhecl/githidecrypt/internal/vault"
+)
+
+func runInit(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("init", stderr)
+	remoteName := fs.String("remote", "origin", "Git remote name to configure")
+	branch := fs.String("branch", vault.DefaultVaultBranch, "Opaque remote vault branch name")
+	passwordFile := fs.String("password-file", "", "Read passphrase from file")
+	keyFile := fs.String("key-file", "", "Read 32+ byte binary key from file")
+	force := fs.Bool("force", false, "Re-initialize local key even if remote vault already exists")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *passwordFile != "" && *keyFile != "" {
+		return crypto.ErrConflictingKeySources
+	}
+
+	gitDir, err := gitexec.GitDir(".")
+	if err != nil {
+		if initErr := gitexec.InitRepo(".", "", "main", false); initErr != nil {
+			return fmt.Errorf("initialize git repository: %w", initErr)
+		}
+		gitDir, err = gitexec.GitDir(".")
+		if err != nil {
+			return err
+		}
+	}
+
+	var cleanURL string
+	if fs.NArg() >= 1 {
+		cleanURL = remote.NormalizeRemoteURL(fs.Arg(0))
+	} else {
+		existingURL, err := gitexec.RemoteGetURL(gitDir, *remoteName)
+		if err != nil {
+			return fmt.Errorf("no remote URL given and remote %q is not configured", *remoteName)
+		}
+		cleanURL = remote.NormalizeRemoteURL(existingURL)
+	}
+	if cleanURL == "" {
+		return fmt.Errorf("remote URL must not be empty")
+	}
+
+	transportURL := formatHelperTransportURL(cleanURL)
+	if err := gitexec.RemoteSetURL(gitDir, *remoteName, transportURL); err != nil {
+		return err
+	}
+	if err := gitexec.ConfigSet(gitDir, "githidecrypt."+*remoteName+".branch", *branch); err != nil {
+		return err
+	}
+
+	store := vault.NewStore(gitDir, cleanURL, *branch)
+	snap, err := store.Sync()
+	if err != nil {
+		return fmt.Errorf("check remote vault: %w", err)
+	}
+	if !snap.Empty && !*force {
+		return fmt.Errorf("remote %s already contains a githidecrypt vault (use 'githidecrypt unlock' or 'githidecrypt clone', or pass --force)", cleanURL)
+	}
+
+	secret, err := readSecretForCommand(*passwordFile, *keyFile, true, "Enter new githidecrypt passphrase (min 12 chars): ")
+	if err != nil {
+		return err
+	}
+	defer crypto.ZeroBytes(secret)
+
+	params, err := crypto.DefaultArgon2Params()
+	if err != nil {
+		return err
+	}
+	mk, err := crypto.DeriveMasterKey(secret, params)
+	if err != nil {
+		return err
+	}
+	defer crypto.ZeroBytes(mk)
+
+	ks, err := crypto.DeriveKeySet(mk, params.Salt)
+	if err != nil {
+		return err
+	}
+	defer ks.Zero()
+
+	hdr, err := vault.NewHeader(ks, params)
+	if err != nil {
+		return err
+	}
+	rec, err := crypto.NewLocalKeyRecord(mk, params, hdr.KeyCheck)
+	if err != nil {
+		return err
+	}
+	if err := crypto.SaveLocalKey(gitDir, *remoteName, rec); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(stdout, "Initialized githidecrypt for remote %q (%s)\n", *remoteName, transportURL)
+	_, _ = fmt.Fprintf(stdout, "Local key cached at %s\n", crypto.LocalKeyPath(gitDir, *remoteName))
+	_, _ = fmt.Fprintf(stdout, "Use normal Git commands: git add . && git commit -m \"...\" && git push -u %s main\n", *remoteName)
+	return nil
+}

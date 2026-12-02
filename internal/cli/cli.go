@@ -1,0 +1,193 @@
+package cli
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/jonathanhecl/githidecrypt/internal/crypto"
+	"github.com/jonathanhecl/githidecrypt/internal/gitexec"
+	"github.com/jonathanhecl/githidecrypt/internal/remote"
+	"github.com/jonathanhecl/githidecrypt/internal/vault"
+)
+
+// Version is overridden at build time with -ldflags "-X github.com/jonathanhecl/githidecrypt/internal/cli.Version=...".
+var Version = "dev"
+
+// Run executes the githidecrypt CLI command and returns a process exit code.
+func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printUsage(stdout)
+		return 0
+	}
+
+	cmd := args[0]
+	rest := args[1:]
+
+	var err error
+	switch cmd {
+	case "init":
+		err = runInit(rest, stdout, stderr)
+	case "clone":
+		err = runClone(rest, stdout, stderr)
+	case "keygen":
+		err = runKeygen(rest, stdout, stderr)
+	case "unlock":
+		err = runUnlock(rest, stdout, stderr)
+	case "lock":
+		err = runLock(rest, stdout, stderr)
+	case "status":
+		err = runStatus(rest, stdout, stderr)
+	case "verify":
+		err = runVerify(rest, stdout, stderr)
+	case "mount":
+		err = runMount(rest, stdout, stderr)
+	case "umount", "unmount":
+		err = runUmount(rest, stdout, stderr)
+	case "version", "-v", "--version":
+		_, _ = fmt.Fprintf(stdout, "githidecrypt %s\n", Version)
+		return 0
+	case "help", "-h", "--help":
+		printUsage(stdout)
+		return 0
+	default:
+		_, _ = fmt.Fprintf(stderr, "githidecrypt: unknown command %q\n\n", cmd)
+		printUsage(stderr)
+		return 2
+	}
+
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `githidecrypt - client-side encrypted Git repositories
+
+Usage:
+  githidecrypt <command> [options]
+
+Repository commands:
+  init      Initialize encryption for a local Git repository and remote
+  clone     Clone an encrypted remote repository
+  status    Show encryption and key status for a configured remote
+  verify    Verify remote vault integrity and decrypt-check every object
+
+Key management commands:
+  keygen    Generate a 32-byte random binary key file
+  unlock    Derive and cache the remote master key locally in .git/
+  lock      Wipe and remove the cached local key for a remote
+
+Optional FUSE workspace (Linux):
+  mount     Mount an encrypted directory as a plaintext FUSE workspace
+  umount    Unmount a FUSE workspace
+
+Other:
+  version   Print version information
+  help      Show this help message
+
+Run 'githidecrypt <command> --help' for command-specific flags.
+`)
+}
+
+func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	return fs
+}
+
+type remoteContext struct {
+	GitDir      string
+	RawURL      string
+	CleanURL    string
+	VaultBranch string
+}
+
+func resolveRemoteContext(dir, remoteName string) (*remoteContext, error) {
+	gitDir, err := gitexec.GitDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("not inside a git repository: %w", err)
+	}
+	rawURL, err := gitexec.RemoteGetURL(gitDir, remoteName)
+	if err != nil {
+		return nil, fmt.Errorf("remote %q is not configured (run 'githidecrypt init' first)", remoteName)
+	}
+	cleanURL := remote.NormalizeRemoteURL(rawURL)
+	branch := vault.DefaultVaultBranch
+	if b, err := gitexec.ConfigGet(gitDir, "githidecrypt."+remoteName+".branch"); err == nil && b != "" {
+		branch = b
+	}
+	return &remoteContext{
+		GitDir:      gitDir,
+		RawURL:      rawURL,
+		CleanURL:    cleanURL,
+		VaultBranch: branch,
+	}, nil
+}
+
+func readSecretForCommand(passwordFile, keyFile string, confirm bool, prompt string) ([]byte, error) {
+	minLen := 0
+	if confirm {
+		minLen = crypto.MinInteractivePasswordLen
+	}
+	return crypto.ReadSecret(crypto.KeySource{
+		PasswordFile: passwordFile,
+		KeyFile:      keyFile,
+		Interactive:  true,
+		Confirm:      confirm,
+		MinLen:       minLen,
+		Prompt:       prompt,
+	})
+}
+
+func deriveAndVerifyKeySet(secret []byte, hdr *vault.Header) ([]byte, *crypto.KeySet, error) {
+	mk, err := crypto.DeriveMasterKey(secret, hdr.KDFParams)
+	if err != nil {
+		return nil, nil, err
+	}
+	ks, err := crypto.DeriveKeySet(mk, hdr.KDFParams.Salt)
+	if err != nil {
+		crypto.ZeroBytes(mk)
+		return nil, nil, err
+	}
+	if err := hdr.VerifyKey(ks); err != nil {
+		ks.Zero()
+		crypto.ZeroBytes(mk)
+		return nil, nil, err
+	}
+	return mk, ks, nil
+}
+
+func pathWithExeDir() string {
+	pathEnv := os.Getenv("PATH")
+	exe, err := os.Executable()
+	if err != nil {
+		return pathEnv
+	}
+	exeDir := filepath.Dir(exe)
+	if exeDir == "" {
+		return pathEnv
+	}
+	for _, entry := range filepath.SplitList(pathEnv) {
+		if entry == exeDir {
+			return pathEnv
+		}
+	}
+	if pathEnv == "" {
+		return "PATH=" + exeDir
+	}
+	return "PATH=" + pathEnv + string(os.PathListSeparator) + exeDir
+}
+
+func formatHelperTransportURL(cleanURL string) string {
+	cleanURL = strings.TrimSpace(cleanURL)
+	if strings.HasPrefix(cleanURL, "githidecrypt::") {
+		return cleanURL
+	}
+	return "githidecrypt::" + cleanURL
+}
