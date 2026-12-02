@@ -797,9 +797,15 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Simulate a stale empty sha1 shadow repository left over from an older version.
+		// Simulate a stale sha1 shadow repository left over from an earlier failed push
+		// (already has an orphan local commit on refs/heads/main, but no refs/remotes/vault/main).
 		shadowDir := vault.ShadowDirForLocal(gitDirA, bareRemote)
 		if err := gitexec.InitRepo(shadowDir, "sha1", vault.DefaultVaultBranch, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gitexec.FastImportCommit(shadowDir, vault.DefaultVaultBranch, "", []gitexec.FastImportFile{
+			{Path: "vault.json", Data: []byte(`{"version":1}`)},
+		}, nil); err != nil {
 			t.Fatal(err)
 		}
 

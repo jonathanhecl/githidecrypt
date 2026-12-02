@@ -101,20 +101,34 @@ func NewStore(localGitDir, remoteURL, vaultBranch string) *Store {
 	}
 }
 
+func alternateObjectFormat(cur string) string {
+	if cur == "sha256" {
+		return "sha1"
+	}
+	return "sha256"
+}
+
+func (s *Store) recreateShadow(objectFormat string) error {
+	if err := os.RemoveAll(s.ShadowDir); err != nil {
+		return err
+	}
+	return gitexec.InitRepo(s.ShadowDir, objectFormat, s.VaultBranch, true)
+}
+
 // EnsureShadow initializes the bare shadow repository using the remote's object format (sha1/sha256).
-// If an empty shadow repository already exists with a mismatched format, it is recreated cleanly.
+// If a shadow repository already exists without a synced remote tracking ref and has a mismatched
+// format (for example from a prior failed push), it is recreated cleanly.
 func (s *Store) EnsureShadow() error {
 	headFile := filepath.Join(s.ShadowDir, "HEAD")
 	if _, err := os.Stat(headFile); err == nil {
-		if _, revErr := gitexec.RevParse(s.ShadowDir, "refs/heads/"+s.VaultBranch); revErr == nil {
+		if _, revErr := gitexec.RevParse(s.ShadowDir, "refs/remotes/vault/"+s.VaultBranch); revErr == nil {
 			return nil
 		}
 		if s.RemoteURL != "" {
 			if remoteFmt, detErr := gitexec.RemoteObjectFormat(s.RemoteURL); detErr == nil && remoteFmt != "" {
 				shadowFmt, fmtErr := gitexec.ObjectFormat(s.ShadowDir)
 				if fmtErr != nil || shadowFmt != remoteFmt {
-					_ = os.RemoveAll(s.ShadowDir)
-					return gitexec.InitRepo(s.ShadowDir, remoteFmt, s.VaultBranch, true)
+					return s.recreateShadow(remoteFmt)
 				}
 			}
 		}
@@ -137,9 +151,13 @@ func (s *Store) Sync() (*RemoteSnapshot, error) {
 	}
 	tip, exists, err := gitexec.ShadowFetch(s.ShadowDir, s.RemoteURL, s.VaultBranch)
 	if errors.Is(err, gitexec.ErrHashAlgorithmMismatch) {
-		_ = os.RemoveAll(s.ShadowDir)
-		if err := s.EnsureShadow(); err != nil {
-			return nil, err
+		curFmt, _ := gitexec.ObjectFormat(s.ShadowDir)
+		nextFmt, detErr := gitexec.RemoteObjectFormat(s.RemoteURL)
+		if detErr != nil || nextFmt == "" || nextFmt == curFmt {
+			nextFmt = alternateObjectFormat(curFmt)
+		}
+		if rErr := s.recreateShadow(nextFmt); rErr != nil {
+			return nil, rErr
 		}
 		tip, exists, err = gitexec.ShadowFetch(s.ShadowDir, s.RemoteURL, s.VaultBranch)
 	}
@@ -483,6 +501,13 @@ func (s *Store) PushRefsWithOptions(localGitDir string, ks *crypto.KeySet, local
 		err = gitexec.ShadowPush(s.ShadowDir, s.RemoteURL, s.VaultBranch)
 		if err == nil {
 			return results, nil
+		}
+		if errors.Is(err, gitexec.ErrHashAlgorithmMismatch) && attempt < maxPushRetries-1 {
+			curFmt, _ := gitexec.ObjectFormat(s.ShadowDir)
+			if rErr := s.recreateShadow(alternateObjectFormat(curFmt)); rErr != nil {
+				return nil, rErr
+			}
+			continue
 		}
 		if errors.Is(err, gitexec.ErrNonFastForward) && attempt < maxPushRetries-1 {
 			continue

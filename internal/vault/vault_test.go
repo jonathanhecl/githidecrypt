@@ -689,3 +689,55 @@ func TestStoreParallelVerifyAndRekey(t *testing.T) {
 		t.Fatal("expected parallel VerifyFull to fail on corrupted object")
 	}
 }
+
+func TestStoreHealsShadowWithFailedPushCommitAgainstSHA256Remote(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "repo")
+	bareRemote := filepath.Join(tmp, "remote-sha256.git")
+
+	if err := gitexec.InitRepo(localDir, "sha1", "main", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitexec.InitRepo(bareRemote, "sha256", "main", true); err != nil {
+		t.Fatal(err)
+	}
+
+	runCmd(t, localDir, "config", "user.name", "Alice")
+	runCmd(t, localDir, "config", "user.email", "alice@example.com")
+	if err := os.WriteFile(filepath.Join(localDir, "data.txt"), []byte("hello sha256\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, localDir, "add", ".")
+	runCmd(t, localDir, "commit", "-m", "Initial")
+
+	gitDir, err := gitexec.GitDir(localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, _, rec := testKeySet(t, "heal-shadow-secret")
+	defer ks.Zero()
+
+	store := NewStore(gitDir, bareRemote, DefaultVaultBranch)
+	// Pre-populate a sha1 shadow with an unpushed commit on refs/heads/main (exact state after failed push).
+	if err := gitexec.InitRepo(store.ShadowDir, "sha1", DefaultVaultBranch, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gitexec.FastImportCommit(store.ShadowDir, DefaultVaultBranch, "", []gitexec.FastImportFile{
+		{Path: "vault.json", Data: []byte(`{"version":1}`)},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := store.PushRefs(gitDir, ks, rec, []PushSpec{
+		{Src: "refs/heads/main", Dst: "refs/heads/main"},
+	})
+	if err != nil {
+		t.Fatalf("PushRefs failed to heal sha1 shadow: %v", err)
+	}
+	if len(results) != 1 || !results[0].OK {
+		t.Fatalf("unexpected push results: %+v", results)
+	}
+	if gotFmt, err := gitexec.ObjectFormat(store.ShadowDir); err != nil || gotFmt != "sha256" {
+		t.Fatalf("shadow format = %q (err=%v), want sha256", gotFmt, err)
+	}
+}
