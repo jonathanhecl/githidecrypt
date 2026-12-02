@@ -169,8 +169,60 @@ Back on Machine A:
 
 ```bash
 git pull origin main
-githidecrypt verify            # Decrypt-checks vault.json, refs.enc, and every object
+githidecrypt verify --full     # Decrypts & hash-checks every object + ref graph
 ```
+
+---
+
+## Key Rotation (`rekey`)
+
+Rotate your vault's passphrase or binary key file at any time. `githidecrypt rekey` decrypts every object in the vault, generates a fresh Argon2id salt and master key, re-encrypts all objects and `refs.enc` with new opaque IDs and nonces, and updates the local cached key:
+
+```bash
+# Rotate to a new passphrase interactively
+githidecrypt rekey
+
+# Rotate from passphrase to a new 32-byte key file
+githidecrypt keygen --out ~/.secrets/new.key
+githidecrypt rekey --new-key-file ~/.secrets/new.key
+
+# Incident response: force-push a single orphan vault commit (drops old encrypted history)
+githidecrypt rekey --new-key-file ~/.secrets/fresh.key --purge-history
+```
+
+After rotating keys, any other authorized machine refreshes its local cache with:
+
+```bash
+githidecrypt unlock --key-file ~/.secrets/new.key
+```
+
+---
+
+## Vault Verification (`verify`)
+
+- **Quick verification** (`githidecrypt verify`): Verifies `vault.json`, decrypts `refs.enc`, and confirms each branch/tag tip object exists on the remote.
+- **Full integrity audit** (`githidecrypt verify --full`): Decrypts and AEAD-authenticates every object under `objects/`, recomputes each object's SHA-1/SHA-256 Git OID, and walks the entire dependency graph from every ref.
+
+---
+
+## Recovery Keys (`recovery-key`)
+
+Create an exportable emergency recovery key (`GHC1-...`) wrapped into `vault.json`:
+
+```bash
+# Create and save a recovery key (or omit --out to print to stdout)
+githidecrypt recovery-key create --out ~/.secrets/vault-recovery.key
+
+# Unlock, clone, or rotate keys using the recovery key
+githidecrypt unlock --recovery-key-file ~/.secrets/vault-recovery.key
+githidecrypt clone --recovery-key-file ~/.secrets/vault-recovery.key git@github.com:user/vault.git
+githidecrypt rekey --recovery-key-file ~/.secrets/vault-recovery.key --new-password-file ~/.secrets/new.pass
+
+# Revoke an active recovery key
+githidecrypt recovery-key revoke
+```
+
+> **Note:** Running `githidecrypt rekey` automatically invalidates any previous recovery key. Re-run `githidecrypt recovery-key create` after rotation if needed.
 
 ---
 
@@ -227,12 +279,14 @@ githidecrypt umount ~/workspace
 | Command | Purpose |
 |---|---|
 | `githidecrypt init [--remote origin] [--branch main] [--password-file \| --key-file] [--force] [url]` | Configure remote transport and local encryption key |
-| `githidecrypt clone [--branch main] [--password-file \| --key-file] <url> [dir]` | Verify key, clone vault, and checkout default branch |
+| `githidecrypt clone [--branch main] [--password-file \| --key-file \| --recovery-key-file] <url> [dir]` | Verify key, clone vault, and checkout default branch |
 | `githidecrypt keygen --out <path> [--force]` | Generate a 32-byte random binary key file (`0600`) |
-| `githidecrypt unlock [--remote origin] [--password-file \| --key-file]` | Verify secret against remote `vault.json` and cache key locally |
+| `githidecrypt unlock [--remote origin] [--password-file \| --key-file \| --recovery-key-file]` | Verify secret against remote `vault.json` and cache key locally |
 | `githidecrypt lock [--remote origin]` | Zero-overwrite and remove cached local key |
+| `githidecrypt rekey [--remote origin] [--password-file \| --key-file \| --recovery-key-file] [--new-password-file \| --new-key-file] [--purge-history]` | Rotate master key and re-encrypt every vault object and ref |
+| `githidecrypt recovery-key <create\|revoke> [--remote origin] [--out <path>]` | Create or revoke an exportable `GHC1-...` recovery key |
 | `githidecrypt status [--remote origin]` | Display remote config, object format, key status, and helper path |
-| `githidecrypt verify [--remote origin] [--password-file \| --key-file]` | Verify `vault.json`, `refs.enc`, and decrypt-check all `objects/` |
+| `githidecrypt verify [--remote origin] [--full] [--password-file \| --key-file \| --recovery-key-file]` | Verify `vault.json` & `refs.enc` (`--full` checks all objects + graph) |
 | `githidecrypt mount [--init] [--foreground] [--allow-other] [--password-file \| --key-file] <cipher-dir> <mountpoint>` | Mount encrypted local workspace over Linux FUSE |
 | `githidecrypt umount <mountpoint>` | Unmount FUSE workspace |
 
@@ -243,10 +297,14 @@ githidecrypt umount ~/workspace
 | `GITHIDECRYPT_KEY_FILE` | Path to 32+ byte binary key file |
 | `GITHIDECRYPT_PASSWORD_FILE` | Path to passphrase file |
 | `GITHIDECRYPT_PASSPHRASE` | Passphrase string directly |
+| `GITHIDECRYPT_RECOVERY_KEY_FILE` | Path to formatted `GHC1-...` recovery key file |
+| `GITHIDECRYPT_RECOVERY_KEY` | Formatted `GHC1-...` recovery key string directly |
 
 ---
 
 ## Security Model & Tradeoffs
+
+See [SECURITY.md](SECURITY.md) for the full threat model, cryptographic design, and key rotation runbook.
 
 - **What the remote cannot see**: File names, directory hierarchy, file contents, commit messages, authors, emails, timestamps, commit graph topology, branch names, and tag names.
 - **What the remote can observe**: Total repository size, approximate individual object sizes (plus 44-byte XChaCha20-Poly1305 framing overhead), number of encrypted objects, and push timestamps.
