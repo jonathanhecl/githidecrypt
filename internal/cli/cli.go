@@ -66,6 +66,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runMount(rest, stdout, stderr)
 	case "umount", "unmount":
 		err = runUmount(rest, stdout, stderr)
+	case "internal-ref-guard":
+		err = runInternalRefGuard(os.Stdin, stdout, stderr)
+	case "internal-push-guard":
+		err = runInternalPushGuard(rest, stderr)
 	case "version", "-v", "--version":
 		_, _ = fmt.Fprintln(stdout, versionString())
 		return 0
@@ -289,5 +293,8 @@ func configureEncryptedRemote(gitDir, remoteName, cleanURL string) error {
 	if err := gitexec.RemoteSetURL(gitDir, remoteName, cleanURL); err != nil {
 		return err
 	}
-	return gitexec.ConfigSet(gitDir, "remote."+remoteName+".vcs", helperVCSName)
+	if err := gitexec.ConfigSet(gitDir, "remote."+remoteName+".vcs", helperVCSName); err != nil {
+		return err
+	}
+	return ensureGitHooks(gitDir)
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -381,28 +382,91 @@ func (h *Helper) ensureKey(snap *vault.RemoteSnapshot) (*crypto.KeySet, *crypto.
 }
 
 func (h *Helper) defaultResolveKey(snap *vault.RemoteSnapshot) (*crypto.KeySet, *crypto.LocalKeyRecord, error) {
-	// 1. Check cached local key by remote name, then by remote URL.
-	for _, keyID := range []string{h.RemoteName, h.RemoteURL} {
-		if keyID == "" {
-			continue
+	// 1. Check cached local key by remote name, by remote URL, and by any
+	// configured remote whose URL matches the invoked URL (e.g. when Git is
+	// invoked with an explicit URL instead of a remote name).
+	candidates := make([]string, 0, 4)
+	addCandidate := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
 		}
-		rec, err := crypto.LoadLocalKey(h.LocalGitDir, keyID)
-		if err == nil {
-			ks, err := rec.DeriveLocalKeySet()
-			if err != nil {
-				return nil, nil, err
+		for _, existing := range candidates {
+			if existing == id {
+				return
 			}
-			if snap != nil && !snap.Empty {
-				if err := snap.Header.VerifyKey(ks); err != nil {
-					ks.Zero()
-					return nil, nil, fmt.Errorf("%w (cached local key does not match remote vault; run 'githidecrypt unlock' or 'githidecrypt init --force' to overwrite the remote vault)", err)
+		}
+		candidates = append(candidates, id)
+	}
+	addCandidate(h.RemoteName)
+	addCandidate(h.RemoteURL)
+	if remoteURLs, err := gitexec.RemoteURLs(h.LocalGitDir); err == nil {
+		for name, rawURL := range remoteURLs {
+			if NormalizeRemoteURL(rawURL) == h.RemoteURL {
+				addCandidate(name)
+			}
+		}
+	}
+
+	var mismatchErr error
+	tryCachedRecord := func(rec *crypto.LocalKeyRecord) (*crypto.KeySet, bool, error) {
+		ks, err := rec.DeriveLocalKeySet()
+		if err != nil {
+			return nil, false, err
+		}
+		if snap != nil && !snap.Empty {
+			if err := snap.Header.VerifyKey(ks); err != nil {
+				ks.Zero()
+				if mismatchErr == nil {
+					mismatchErr = fmt.Errorf("%w (cached local key does not match remote vault; run 'githidecrypt unlock' or 'githidecrypt init --force' to overwrite the remote vault)", err)
 				}
+				return nil, false, nil
 			}
-			return ks, rec, nil
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		return ks, true, nil
+	}
+
+	for _, keyID := range candidates {
+		rec, err := crypto.LoadLocalKey(h.LocalGitDir, keyID)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return nil, nil, err
 		}
+		ks, ok, err := tryCachedRecord(rec)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
+			return ks, rec, nil
+		}
+	}
+
+	// 2. Fallback: scan all cached key records and pick the one that unlocks the vault.
+	if snap != nil && !snap.Empty {
+		entries, err := os.ReadDir(crypto.LocalKeyDir(h.LocalGitDir))
+		if err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".key") {
+					continue
+				}
+				rec, err := crypto.LoadLocalKeyFile(filepath.Join(crypto.LocalKeyDir(h.LocalGitDir), entry.Name()))
+				if err != nil {
+					continue
+				}
+				ks, ok, err := tryCachedRecord(rec)
+				if err != nil {
+					continue
+				}
+				if ok {
+					return ks, rec, nil
+				}
+			}
+		}
+	}
+	if mismatchErr != nil {
+		return nil, nil, mismatchErr
 	}
 
 	// 2. If remote vault is empty and no local key exists, user must run `githidecrypt init`.

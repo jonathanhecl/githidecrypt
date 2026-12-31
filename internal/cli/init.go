@@ -100,6 +100,21 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	}
 	if !needsReset && !snap.Empty {
 		if !*force {
+			// Refreshing an already-initialized local repo (remote configuration,
+			// hooks, etc.) is safe and needs no passphrase when the cached key
+			// already unlocks the remote vault.
+			if fs.NArg() == 0 {
+				if rec, loadErr := crypto.LoadLocalKey(gitDir, *remoteName); loadErr == nil {
+					if ks, deriveErr := rec.DeriveLocalKeySet(); deriveErr == nil {
+						verifyErr := snap.Header.VerifyKey(ks)
+						ks.Zero()
+						if verifyErr == nil {
+							_, _ = fmt.Fprintf(stdout, "githidecrypt is already initialized for remote %q; local configuration and hooks refreshed\n", *remoteName)
+							return nil
+						}
+					}
+				}
+			}
 			return fmt.Errorf("remote %s already contains a githidecrypt vault (use 'githidecrypt unlock' or 'githidecrypt clone', or pass --force to overwrite the remote vault)", cleanURL)
 		}
 		needsReset = true

@@ -26,6 +26,7 @@ The remote repository stores a single neutral branch (`main` by default) with sy
 - Interactive `--password` and `--new-password` flags accept **no** command-line value: typed passphrases are always read directly from `/dev/tty` at runtime so they are never recorded in shell history.
 - When unlocked, the derived 32-byte master key is cached locally in `.git/githidecrypt/remotes/<remote>.key` with `0600` permissions. Run `githidecrypt lock` on shared machines to overwrite and remove it.
 - Anyone with read/write access to your local machine while unlocked—or with both your passphrase/key-file and the remote—can access the vault.
+- `githidecrypt init`, `clone`, and `unlock` install repository-local guard hooks (`.git/hooks/reference-transaction` and `.git/hooks/pre-push`) when no user hook exists. The ref guard repairs remote-tracking/temporary refs that a GUI client updated directly to an encrypted vault commit, and the push guard blocks pushes sent straight to a githidecrypt remote URL that would bypass encryption. Hooks are local code in the repository; review them if you inspect untrusted checkouts.
 
 ---
 

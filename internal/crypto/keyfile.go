@@ -375,9 +375,14 @@ func SafeRemoteFilename(name string) string {
 	return "url-" + hex.EncodeToString(sum[:12])
 }
 
+// LocalKeyDir returns the directory inside gitDir that stores cached remote key records.
+func LocalKeyDir(gitDir string) string {
+	return filepath.Join(gitDir, "githidecrypt", "remotes")
+}
+
 // LocalKeyPath returns the path inside gitDir for storing a remote's key record.
 func LocalKeyPath(gitDir, remoteName string) string {
-	return filepath.Join(gitDir, "githidecrypt", "remotes", SafeRemoteFilename(remoteName)+".key")
+	return filepath.Join(LocalKeyDir(gitDir), SafeRemoteFilename(remoteName)+".key")
 }
 
 // SaveLocalKey atomically writes the LocalKeyRecord with strict 0600/0700 permissions.
@@ -402,7 +407,11 @@ func SaveLocalKey(gitDir, remoteName string, rec *LocalKeyRecord) error {
 
 // LoadLocalKey reads the LocalKeyRecord for remoteName from gitDir.
 func LoadLocalKey(gitDir, remoteName string) (*LocalKeyRecord, error) {
-	path := LocalKeyPath(gitDir, remoteName)
+	return LoadLocalKeyFile(LocalKeyPath(gitDir, remoteName))
+}
+
+// LoadLocalKeyFile reads a LocalKeyRecord from an explicit path.
+func LoadLocalKeyFile(path string) (*LocalKeyRecord, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err

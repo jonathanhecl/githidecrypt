@@ -277,6 +277,28 @@ func RemoteGetURL(gitDir, name string) (string, error) {
 	return ConfigGet(gitDir, "remote."+name+".url")
 }
 
+// RemoteURLs returns configured remote names mapped to their fetch URLs.
+func RemoteURLs(gitDir string) (map[string]string, error) {
+	out, err := runGit("", gitDir, nil, "config", "--get-regexp", `^remote\..*\.url$`)
+	if err != nil {
+		return nil, err
+	}
+	res := make(map[string]string)
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		key, val, ok := strings.Cut(scanner.Text(), " ")
+		if !ok {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url")
+		if name == "" {
+			continue
+		}
+		res[name] = strings.TrimSpace(val)
+	}
+	return res, scanner.Err()
+}
+
 // RemoteSetURL creates or updates remote.<name>.url in gitDir.
 func RemoteSetURL(gitDir, name, url string) error {
 	if _, err := RemoteGetURL(gitDir, name); err == nil {

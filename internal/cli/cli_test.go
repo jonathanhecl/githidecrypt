@@ -142,6 +142,11 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build git-remote-githidecrypt: %v\n%s", err, string(out))
 	}
+	cliBin := filepath.Join(binDir, "githidecrypt")
+	buildCLICmd := exec.Command("go", "build", "-o", cliBin, "../../cmd/githidecrypt")
+	if out, err := buildCLICmd.CombinedOutput(); err != nil {
+		t.Fatalf("build githidecrypt: %v\n%s", err, string(out))
+	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	t.Run("keyfile-keygen-init-push-verify-clone-pull", func(t *testing.T) {
@@ -237,6 +242,110 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 		gotBytes, err := os.ReadFile(filepath.Join(repoA, "notes.md"))
 		if err != nil || !strings.Contains(string(gotBytes), "Updated by Bob") {
 			t.Fatalf("repoA pull did not receive Bob's update: %q err=%v", string(gotBytes), err)
+		}
+	})
+
+	t.Run("raw-url-fetch-repaired-and-raw-push-blocked", func(t *testing.T) {
+		tmp := t.TempDir()
+		keyFile := filepath.Join(tmp, "vault.key")
+		bareRemote := filepath.Join(tmp, "remote.git")
+		repoA := filepath.Join(tmp, "repoA")
+		repoB := filepath.Join(tmp, "repoB")
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repoA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, errOut, code := runCLI(t, tmp, "keygen", "--out", keyFile); code != 0 {
+			t.Fatalf("keygen failed: %s", errOut)
+		}
+		if _, errOut, code := runCLI(t, repoA, "init", "--key-file", keyFile, bareRemote); code != 0 {
+			t.Fatalf("init failed: %s", errOut)
+		}
+		if _, err := os.Stat(filepath.Join(repoA, ".git", "hooks", "reference-transaction")); err != nil {
+			t.Fatalf("reference-transaction hook not installed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(repoA, ".git", "hooks", "pre-push")); err != nil {
+			t.Fatalf("pre-push hook not installed: %v", err)
+		}
+		runGitTest(t, repoA, "config", "user.name", "Alice")
+		runGitTest(t, repoA, "config", "user.email", "alice@example.com")
+		if err := os.WriteFile(filepath.Join(repoA, "notes.md"), []byte("first\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", "notes.md")
+		runGitTest(t, repoA, "commit", "-m", "first secret commit")
+		runGitTest(t, repoA, "push", "-u", "origin", "main")
+
+		if _, errOut, code := runCLI(t, tmp, "clone", "--key-file", keyFile, bareRemote, repoB); code != 0 {
+			t.Fatalf("clone failed: %s", errOut)
+		}
+		runGitTest(t, repoB, "config", "user.name", "Bob")
+		runGitTest(t, repoB, "config", "user.email", "bob@example.com")
+
+		// Advance the remote vault from repoA so the raw fetch would change origin/main.
+		if err := os.WriteFile(filepath.Join(repoA, "notes.md"), []byte("second\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoA, "add", "notes.md")
+		runGitTest(t, repoA, "commit", "-m", "second secret commit")
+		runGitTest(t, repoA, "push")
+		wantOID := runGitTest(t, repoA, "rev-parse", "main")
+
+		// Simulate a Git GUI that fetches the raw URL directly (bypassing remote.vcs).
+		runGitTest(t, repoB, "fetch", "--no-tags", "--no-recurse-submodules", "--", bareRemote, "+refs/heads/main:refs/remotes/origin/main")
+		if got := runGitTest(t, repoB, "rev-parse", "origin/main"); got != wantOID {
+			t.Fatalf("origin/main after raw fetch = %s, want decrypted %s", got, wantOID)
+		}
+		if _, err := os.Stat(filepath.Join(repoB, "vault.json")); !os.IsNotExist(err) {
+			t.Fatalf("raw fetch left vault.json in worktree: %v", err)
+		}
+		if logOut := runGitTest(t, repoB, "log", "-1", "--format=%s", "origin/main"); logOut != "second secret commit" {
+			t.Fatalf("origin/main subject = %q, want plaintext commit", logOut)
+		}
+
+		// Explicit helper-scheme URLs also resolve the cached key by matching the configured remote URL.
+		runGitTest(t, repoB, "fetch", "--no-tags", "githidecrypt::"+bareRemote, "+refs/heads/main:refs/remotes/origin/directtest")
+		if got := runGitTest(t, repoB, "rev-parse", "origin/directtest"); got != wantOID {
+			t.Fatalf("helper fetch via explicit scheme URL = %s, want decrypted %s", got, wantOID)
+		}
+
+		// Temporary refs (e.g. OpenChamber pull staging refs) are repaired too.
+		tempRef := "refs/openchamber/network/test-op"
+		runGitTest(t, repoB, "fetch", "--no-tags", "--no-recurse-submodules", "--", bareRemote, "+refs/heads/main:"+tempRef)
+		if got := runGitTest(t, repoB, "rev-parse", tempRef); got != wantOID {
+			t.Fatalf("%s after raw fetch = %s, want decrypted %s", tempRef, got, wantOID)
+		}
+
+		// A direct push to the raw URL must be blocked so plaintext never reaches the remote.
+		rawPush := exec.Command("git", "push", "--", bareRemote, "HEAD:refs/heads/leak")
+		rawPush.Dir = repoB
+		rawPush.Env = gitexec.SanitizedEnv()
+		pushOut, pushErr := rawPush.CombinedOutput()
+		if pushErr == nil {
+			t.Fatalf("expected raw URL push to be blocked, output: %s", string(pushOut))
+		}
+		if !strings.Contains(string(pushOut), "refusing direct push") {
+			t.Fatalf("raw push output missing guard message: %s", string(pushOut))
+		}
+		if refs := runGitTest(t, bareRemote, "show-ref"); strings.Contains(refs, "refs/heads/leak") {
+			t.Fatalf("blocked raw push still created leak branch on remote: %s", refs)
+		}
+
+		// Normal helper pull and push still work.
+		runGitTest(t, repoB, "pull")
+		if err := os.WriteFile(filepath.Join(repoB, "notes.md"), []byte("third\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repoB, "add", "notes.md")
+		runGitTest(t, repoB, "commit", "-m", "third secret commit")
+		runGitTest(t, repoB, "push")
+
+		// Refreshing an existing repo via `init` succeeds without a passphrase and keeps hooks installed.
+		out, errOut, code := runCLI(t, repoB, "init")
+		if code != 0 || !strings.Contains(out, "already initialized") {
+			t.Fatalf("init refresh failed (%d): out=%q err=%q", code, out, errOut)
 		}
 	})
 
@@ -1163,6 +1272,11 @@ func TestTransparentWorkflowAndRemoteOpacity(t *testing.T) {
 	buildCmd := exec.Command("go", "build", "-o", helperBin, "../../cmd/git-remote-githidecrypt")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build git-remote-githidecrypt: %v\n%s", err, string(out))
+	}
+	cliBin := filepath.Join(binDir, "githidecrypt")
+	buildCLICmd := exec.Command("go", "build", "-o", cliBin, "../../cmd/githidecrypt")
+	if out, err := buildCLICmd.CombinedOutput(); err != nil {
+		t.Fatalf("build githidecrypt: %v\n%s", err, string(out))
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 

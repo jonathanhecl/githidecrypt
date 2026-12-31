@@ -202,6 +202,14 @@ What happens automatically under the hood:
 > git config remote.origin.vcs githidecrypt
 > ```
 
+> [!IMPORTANT]
+> **Local guard hooks keep plaintext repositories safe from GUI clients that bypass `remote.<name>.vcs`.** Some Git GUIs (including OpenChamber) run `git fetch <raw-url>` / `git push <raw-url>` instead of using the configured remote name. Without a guard, a raw fetch would check out the opaque vault branch locally and a raw push could publish plaintext objects. `githidecrypt init`, `clone`, and `unlock` install two repository hooks (only when no user hook already exists):
+>
+> - `.git/hooks/reference-transaction` — detects when a raw fetch updates a remote-tracking/temporary ref to an encrypted vault commit and transparently re-fetches that ref through `git-remote-githidecrypt`, so local refs stay plaintext.
+> - `.git/hooks/pre-push` — refuses direct pushes to a githidecrypt remote URL that would skip encryption, telling you to push via the configured remote name (`git push origin ...`).
+>
+> To refresh configuration and hooks on an existing encrypted repository, run `githidecrypt init` inside it (no passphrase is needed when the cached local key already unlocks the vault).
+
 ```mermaid
 sequenceDiagram
     actor User as Developer or AI Agent

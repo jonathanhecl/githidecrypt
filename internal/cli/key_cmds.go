@@ -79,6 +79,9 @@ func runUnlock(args []string, stdout, stderr io.Writer) error {
 	if err := crypto.SaveLocalKey(ctx.GitDir, *remoteName, rec); err != nil {
 		return err
 	}
+	if err := ensureGitHooks(ctx.GitDir); err != nil {
+		return err
+	}
 
 	_, _ = fmt.Fprintf(stdout, "Unlocked remote %q; key cached at %s\n", *remoteName, crypto.LocalKeyPath(ctx.GitDir, *remoteName))
 	return nil
