@@ -92,8 +92,7 @@ func runClone(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	transportURL := formatHelperTransportURL(cleanURL)
-	if err := gitexec.RemoteSetURL(targetGitDir, "origin", transportURL); err != nil {
+	if err := configureEncryptedRemote(targetGitDir, "origin", cleanURL); err != nil {
 		return err
 	}
 	if err := gitexec.ConfigSet(targetGitDir, "githidecrypt.origin.branch", *branch); err != nil {

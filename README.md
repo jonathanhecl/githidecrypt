@@ -194,6 +194,14 @@ What happens automatically under the hood:
 - On `git push`, Git spawns `git-remote-githidecrypt`, which reads your local objects via `git cat-file --batch`, encrypts every missing object individually, encrypts `refs.enc`, commits them into a single neutral `sync` commit in a bare shadow cache, and pushes to the remote's `main` branch.
 - When you only need local disk encryption on Linux in addition to remote encryption, add the optional [FUSE workspace](#optional-linux-fuse-workspace-mount--umount).
 
+> [!NOTE]
+> `githidecrypt init` and `githidecrypt clone` store the original clean URL in `remote.<name>.url` and set `remote.<name>.vcs=githidecrypt`. Git routes that remote through `git-remote-githidecrypt` automatically, while GUI Git clients (such as OpenChamber) still see a standard HTTPS/SSH remote URL. Repositories created by older versions with a `githidecrypt::` URL can be migrated without re-encrypting:
+>
+> ```bash
+> git config remote.origin.url git@github.com:your-user/your-opaque-repo.git
+> git config remote.origin.vcs githidecrypt
+> ```
+
 ```mermaid
 sequenceDiagram
     actor User as Developer or AI Agent

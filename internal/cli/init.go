@@ -76,8 +76,7 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	transportURL := formatHelperTransportURL(cleanURL)
-	if err := gitexec.RemoteSetURL(gitDir, *remoteName, transportURL); err != nil {
+	if err := configureEncryptedRemote(gitDir, *remoteName, cleanURL); err != nil {
 		return err
 	}
 	if err := gitexec.ConfigSet(gitDir, "githidecrypt."+*remoteName+".branch", *branch); err != nil {
@@ -154,7 +153,7 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	if needsReset {
 		_, _ = fmt.Fprintf(stdout, "Overwrote remote vault branch %q with a fresh encrypted vault (old remote history orphaned)\n", *branch)
 	}
-	_, _ = fmt.Fprintf(stdout, "Initialized githidecrypt for remote %q (%s, format: %s)\n", *remoteName, transportURL, localFmt)
+	_, _ = fmt.Fprintf(stdout, "Initialized githidecrypt for remote %q (%s, format: %s)\n", *remoteName, cleanURL, localFmt)
 	_, _ = fmt.Fprintf(stdout, "Local key cached at %s\n", crypto.LocalKeyPath(gitDir, *remoteName))
 	_, _ = fmt.Fprintf(stdout, "Use normal Git commands: git add . && git commit -m \"...\" && git push -u %s main\n", *remoteName)
 	return nil

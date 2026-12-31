@@ -169,6 +169,15 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("init failed (%d): %s\n%s", code, out, errOut)
 		}
+		if got := runGitTest(t, repoA, "config", "--get", "remote.origin.url"); got != bareRemote {
+			t.Fatalf("remote.origin.url = %q, want clean URL %q", got, bareRemote)
+		}
+		if got := runGitTest(t, repoA, "config", "--get", "remote.origin.vcs"); got != "githidecrypt" {
+			t.Fatalf("remote.origin.vcs = %q, want githidecrypt", got)
+		}
+		if got := runGitTest(t, repoA, "remote", "get-url", "origin"); got != bareRemote {
+			t.Fatalf("git remote get-url origin = %q, want clean URL %q", got, bareRemote)
+		}
 
 		// 3. normal git add, commit, push
 		runGitTest(t, repoA, "config", "user.name", "Alice")
@@ -203,6 +212,15 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 		out, errOut, code = runCLI(t, tmp, "clone", "--key-file", keyFile, bareRemote, repoB)
 		if code != 0 {
 			t.Fatalf("clone failed (%d): %s\n%s", code, out, errOut)
+		}
+		if got := runGitTest(t, repoB, "config", "--get", "remote.origin.url"); got != bareRemote {
+			t.Fatalf("cloned remote.origin.url = %q, want clean URL %q", got, bareRemote)
+		}
+		if got := runGitTest(t, repoB, "config", "--get", "remote.origin.vcs"); got != "githidecrypt" {
+			t.Fatalf("cloned remote.origin.vcs = %q, want githidecrypt", got)
+		}
+		if got := runGitTest(t, repoB, "remote", "get-url", "origin"); got != bareRemote {
+			t.Fatalf("cloned git remote get-url origin = %q, want clean URL %q", got, bareRemote)
 		}
 
 		// 6. edit/commit/push from repoB and git pull in repoA

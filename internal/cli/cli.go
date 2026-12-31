@@ -279,10 +279,15 @@ func pathWithExeDir() string {
 	return "PATH=" + pathEnv + string(os.PathListSeparator) + exeDir
 }
 
-func formatHelperTransportURL(cleanURL string) string {
+const helperVCSName = "githidecrypt"
+
+// configureEncryptedRemote stores the clean remote URL and selects the
+// git-remote-githidecrypt helper via remote.<name>.vcs. Keeping the URL clean
+// lets Git GUIs (including OpenChamber) parse the remote like a normal one.
+func configureEncryptedRemote(gitDir, remoteName, cleanURL string) error {
 	cleanURL = strings.TrimSpace(cleanURL)
-	if strings.HasPrefix(cleanURL, "githidecrypt::") {
-		return cleanURL
+	if err := gitexec.RemoteSetURL(gitDir, remoteName, cleanURL); err != nil {
+		return err
 	}
-	return "githidecrypt::" + cleanURL
+	return gitexec.ConfigSet(gitDir, "remote."+remoteName+".vcs", helperVCSName)
 }
