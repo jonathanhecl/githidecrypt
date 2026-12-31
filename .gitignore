@@ -38,6 +38,6 @@ go.work.sum
 /githidecrypt
 /git-remote-githidecrypt
 
-
+.DS_Store
 .engram/
 .atl/
