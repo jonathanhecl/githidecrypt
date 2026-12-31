@@ -291,14 +291,14 @@ flowchart TD
 
 | Mode | Flag | Best For | Behavior |
 |---|---|---|---|
-| **Interactive Passphrase** | *(default)* or `--password` | Everyday developers | Prompts twice via `/dev/tty` (min 12 chars); never touches stdin or shell history. |
-| **Passphrase File** | `--password-file <path>` | Scripts & reproducible setups | Reads passphrase from file (strips one trailing `\n` or `\r\n`). |
+| **Interactive Passphrase** | *(default)* or `--password` | Everyday developers | Prompts twice via `/dev/tty` (min 12 chars, strength-checked, see [Passphrase Policy](#passphrase-strength-policy)); never touches stdin or shell history. |
+| **Passphrase File** | `--password-file <path>` | Scripts & reproducible setups | Reads passphrase from file (strips one trailing `\n` or `\r\n`); strength-checked when creating a new vault. |
 | **Binary Key File** | `--key-file <path>` | Maximum entropy & CI/CD | Reads 32+ raw CSPRNG bytes generated via `githidecrypt keygen` (`0600`). |
 | **Key File + Interactive Passphrase (2FA)** | `--key-file <path> --password` | High-security interactive | Prompts passphrase via `/dev/tty` at runtime and combines both factors (`CombineSecrets`) before Argon2id. |
 | **Key File + Passphrase File (2FA)** | `--key-file <path> --password-file <path>` | High-security automation | Combines key file + passphrase file (`CombineSecrets`) before Argon2id. |
 
 ```bash
-# 1. Interactive passphrase (minimum 12 characters, confirmed via /dev/tty)
+# 1. Interactive passphrase (minimum 12 characters + strength policy, confirmed via /dev/tty)
 githidecrypt init git@github.com:user/vault.git
 
 # 2. Passphrase from file
@@ -317,6 +317,19 @@ githidecrypt init --key-file ~/.secrets/repo.key --password-file ~/.secrets/repo
 
 > [!NOTE]
 > `--password` takes **no value** on the command line so typed passwords are never recorded in terminal history—it always prompts via `/dev/tty`. `--password` and `--password-file` are mutually exclusive, while `--key-file` can be combined with either one. Interactive prompts open `/dev/tty` directly so Git's remote-helper stdin protocol stream is never disturbed.
+
+### Passphrase Strength Policy
+
+When a **new** passphrase is chosen (`init`, `rekey`, `mount --init` — interactive or via file), `githidecrypt` refuses weak secrets with a `weak passphrase` error. The policy is checked only when creating or rotating a secret; existing vaults created with older passphrases can still be unlocked, cloned, and verified.
+
+A new passphrase is accepted when it:
+
+- Has at least **12 characters** (the hard length floor).
+- Is not a commonly used password/wordlist entry (normalized, including leet substitutions and trailing digits, e.g. `P@ssw0rd!2024`).
+- Uses at least **5 distinct characters** and is not a repetition of a shorter block (`abcabcabcabc`).
+- Has an estimated entropy of at least **70 bits** after penalties for repeated characters and alphabetic/digit/keyboard sequences (`abcdef`, `123456`, `qwerty`).
+
+In practice: use a long passphrase of **16+ characters** (multiple unrelated words are excellent), or a 12+ character password that mixes upper/lowercase, digits, and symbols without dictionary words or sequences. Passphrase files are validated with the same policy on creation, and binary key-file secrets (single-factor or 2FA) are not subject to passphrase rules.
 
 ### Overwriting an Existing Remote (`init --force`) & SHA-256 Remotes
 

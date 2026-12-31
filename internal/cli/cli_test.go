@@ -222,6 +222,46 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 		}
 	})
 
+	t.Run("init-and-rekey-reject-weak-passphrases", func(t *testing.T) {
+		tmp := t.TempDir()
+		bareRemote := filepath.Join(tmp, "remote.git")
+		repo := filepath.Join(tmp, "repo")
+		weakPass := filepath.Join(tmp, "weak.pass")
+		strongPass := filepath.Join(tmp, "strong.pass")
+		weakRotate := filepath.Join(tmp, "weak-rotate.pass")
+		if err := gitexec.InitRepo(bareRemote, "sha1", "main", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(weakPass, []byte("password1234\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(strongPass, []byte("silver-lantern-cobalt-voyage\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(weakRotate, []byte("qwertyuiopasdf\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, errOut, code := runCLI(t, repo, "init", "--password-file", weakPass, bareRemote); code == 0 {
+			t.Fatal("expected init with weak passphrase to fail")
+		} else if !strings.Contains(errOut, "weak passphrase") {
+			t.Fatalf("expected weak passphrase error, got: %s", errOut)
+		}
+
+		if _, errOut, code := runCLI(t, repo, "init", "--password-file", strongPass, bareRemote); code != 0 {
+			t.Fatalf("init with strong passphrase failed: %s", errOut)
+		}
+
+		if _, errOut, code := runCLI(t, repo, "rekey", "--password-file", strongPass, "--new-password-file", weakRotate); code == 0 {
+			t.Fatal("expected rekey to weak passphrase to fail")
+		} else if !strings.Contains(errOut, "weak passphrase") {
+			t.Fatalf("expected weak passphrase error from rekey, got: %s", errOut)
+		}
+	})
+
 	t.Run("password-file-init-lock-status-unlock-and-init-refusal", func(t *testing.T) {
 		tmp := t.TempDir()
 		passFile := filepath.Join(tmp, "pass.txt")

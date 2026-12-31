@@ -97,7 +97,7 @@ func runMount(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 
-		secret, err := readSecretForCommand(*passwordFile, *keyFile, *askPassword, true, "Enter new passphrase for FUSE workspace (min 12 chars): ")
+		secret, err := readSecretForCommand(*passwordFile, *keyFile, *askPassword, true, "Enter new passphrase for FUSE workspace (min 12 chars; must be strong): ")
 		if err != nil {
 			return err
 		}

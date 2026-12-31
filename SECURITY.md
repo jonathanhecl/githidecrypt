@@ -43,6 +43,19 @@ The remote repository stores a single neutral branch (`main` by default) with sy
 
 ---
 
+### Passphrase Policy (Weak-Secret Mitigation)
+
+Because an adversary who exfiltrates the encrypted remote can attack the Argon2id output offline at their own pace, the passphrase is the primary practical weak point. `githidecrypt` therefore enforces a passphrase policy whenever a **new** secret is chosen (`init`, `rekey`, `mount --init`, whether interactive or from a password file / environment):
+
+- Minimum length 12 characters.
+- Rejection of common/breached password base words after normalization (symbols stripped, leet substitutions folded, trailing digits removed).
+- Rejection of passphrases with fewer than 5 distinct characters or exact repetition of a shorter block.
+- Minimum estimated entropy of **70 bits**, with penalties for repeated-character runs, alphabetic/digit sequences, and keyboard walks.
+
+The policy is **not** applied when unlocking, cloning, or verifying an existing vault, so older vaults remain accessible. Binary key files bypass the policy (they are 32 CSPRNG bytes); when combined with a passphrase (2FA), the passphrase component is still validated at creation time.
+
+---
+
 ## 3. Key Rotation Runbook (`githidecrypt rekey`)
 
 ### Routine Rotation (Passphrase Change or Key Hygiene)

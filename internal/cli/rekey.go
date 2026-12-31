@@ -93,8 +93,9 @@ func runRekey(args []string, stdout, stderr io.Writer) error {
 		Interactive:      true,
 		Confirm:          true,
 		MinLen:           crypto.MinInteractivePasswordLen,
+		ValidateStrength: true,
 		NoEnv:            true,
-		Prompt:           "Enter NEW githidecrypt passphrase (min 12 chars): ",
+		Prompt:           "Enter NEW githidecrypt passphrase (min 12 chars; must be strong): ",
 		ReadPasswordFunc: interactivePasswordReader,
 	})
 	if err != nil {

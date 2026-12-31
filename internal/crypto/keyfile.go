@@ -48,13 +48,16 @@ var (
 
 // KeySource configures how a secret is obtained from flags, environment, or TTY.
 type KeySource struct {
-	PasswordFile     string
-	KeyFile          string
-	Passphrase       string
-	AskPassword      bool
-	Interactive      bool
-	Confirm          bool
-	MinLen           int
+	PasswordFile string
+	KeyFile      string
+	Passphrase   string
+	AskPassword  bool
+	Interactive  bool
+	Confirm      bool
+	MinLen       int
+	// ValidateStrength enforces ValidateNewPassphrase on the passphrase component.
+	// Set it only when creating or rotating a secret, never when unlocking an existing vault.
+	ValidateStrength bool
 	Prompt           string
 	NoEnv            bool
 	ReadPasswordFunc func(prompt string, confirm bool, minLen int) ([]byte, error)
@@ -135,6 +138,13 @@ func resolveSecretPair(keyPath, passFile, passphrase string, askPass bool, src K
 		ZeroBytes(keyBytes)
 		return nil, err
 	}
+	if len(passBytes) > 0 && src.ValidateStrength {
+		if err := ValidateNewPassphrase(passBytes); err != nil {
+			ZeroBytes(keyBytes)
+			ZeroBytes(passBytes)
+			return nil, err
+		}
+	}
 
 	if len(keyBytes) > 0 && len(passBytes) > 0 {
 		defer ZeroBytes(keyBytes)
@@ -186,7 +196,7 @@ func ReadSecret(src KeySource) ([]byte, error) {
 	if !src.Interactive {
 		return nil, ErrNoKeySource
 	}
-	return readInteractive(src)
+	return resolveSecretPair("", "", "", true, src)
 }
 
 func readBinaryKeyFile(path string) ([]byte, error) {

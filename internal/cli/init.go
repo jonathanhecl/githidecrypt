@@ -106,7 +106,7 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 		needsReset = true
 	}
 
-	secret, err := readSecretForCommand(*passwordFile, *keyFile, *askPassword, true, "Enter new githidecrypt passphrase (min 12 chars): ")
+	secret, err := readSecretForCommand(*passwordFile, *keyFile, *askPassword, true, "Enter new githidecrypt passphrase (min 12 chars; must be strong): ")
 	if err != nil {
 		return err
 	}

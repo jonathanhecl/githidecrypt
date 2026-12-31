@@ -182,6 +182,7 @@ func readSecretForCommand(passwordFile, keyFile string, askPassword, confirm boo
 		Interactive:      true,
 		Confirm:          confirm,
 		MinLen:           minLen,
+		ValidateStrength: confirm,
 		Prompt:           prompt,
 		ReadPasswordFunc: interactivePasswordReader,
 	})
