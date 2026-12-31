@@ -38,7 +38,7 @@
 | **Filenames & Folders** | Normal tree (`secrets/prod.env`, `src/main.go`) | Encrypted inside `tree` objects under `objects/<2hex>/<62hex>.enc` |
 | **File Contents** | Normal plaintext working files | Individually AEAD-encrypted (`XChaCha20-Poly1305`, fresh 24B nonce) |
 | **Commit Messages** | Full history (`"Add billing credentials"`) | Synthetic commit messages (`"sync #1"`, `"sync #2"`, …) only |
-| **Author & Timestamps** | Your real Git identity and commit dates | `githidecrypt <noreply@githidecrypt.local>` at Unix epoch `0 +0000` |
+| **Author & Timestamps** | Your real Git identity and commit dates | `githidecrypt <noreply@githidecrypt.local>` at the real commit timestamp (can be hidden with `commit date null`) |
 | **Branches & Tags** | `main`, `feat/billing`, `v1.0`, etc. | Single neutral branch (`main`) + encrypted `refs.enc` manifest |
 | **Object Hashes** | Exact Git `sha1` or `sha256` OIDs preserved | Keyed `HMAC-SHA256` opaque IDs (`objects/19/a8...4f.enc`) |
 | **Push / Pull Granularity** | Standard `git push` / `git pull` | Incremental 1-object-to-1-encrypted-file transfers (no giant packfile) |
@@ -347,8 +347,8 @@ You can customize the opaque commit message and timestamp written to the remote 
 ```bash
 githidecrypt commit text "sync"          # Fixed message ("sync") without counter
 githidecrypt commit text "sync" inc      # Incremental message ("sync #1", "sync #2", ...) [default]
-githidecrypt commit date real            # Current UTC timestamp
-githidecrypt commit date null            # Epoch 0 timestamp ("0 +0000") [default]
+githidecrypt commit date real            # Current UTC timestamp [default]
+githidecrypt commit date null            # Epoch 0 timestamp ("0 +0000")
 githidecrypt commit date related         # Current UTC date truncated to 00:00:00 UTC (day-level)
 githidecrypt commit                      # Show current settings
 ```

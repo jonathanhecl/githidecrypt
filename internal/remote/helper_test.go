@@ -5,8 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jonathanhecl/githidecrypt/internal/crypto"
 	"github.com/jonathanhecl/githidecrypt/internal/gitexec"
@@ -196,7 +198,9 @@ func TestEndToEndGitRemoteHelper(t *testing.T) {
 		runGitCmd(t, repoA, []string{pathEnv}, "checkout", "main")
 
 		// Push transparently with standard git push (NO env vars!).
+		pushBefore := time.Now().UTC().Unix()
 		runGitCmd(t, repoA, []string{pathEnv}, "push", "origin", "main", "feat/top-secret", "--tags")
+		pushAfter := time.Now().UTC().Unix()
 
 		// Opacity audit on bareRemote.
 		refsOut := runGitCmd(t, bareRemote, nil, "show-ref")
@@ -204,8 +208,16 @@ func TestEndToEndGitRemoteHelper(t *testing.T) {
 			t.Fatalf("bare remote exposed extra refs:\n%s", refsOut)
 		}
 		logMeta := runGitCmd(t, bareRemote, nil, "log", "--format=%an|%ae|%at|%cn|%ce|%ct|%s", "main")
-		if logMeta != "githidecrypt|noreply@githidecrypt.local|0|githidecrypt|noreply@githidecrypt.local|0|sync #1" {
+		metaParts := strings.Split(logMeta, "|")
+		if len(metaParts) != 7 || metaParts[0] != "githidecrypt" || metaParts[1] != "noreply@githidecrypt.local" ||
+			metaParts[3] != "githidecrypt" || metaParts[4] != "noreply@githidecrypt.local" || metaParts[6] != "sync #1" {
 			t.Fatalf("bare remote leaked commit metadata:\n%s", logMeta)
+		}
+		for _, tsStr := range []string{metaParts[2], metaParts[5]} {
+			ts, err := strconv.ParseInt(tsStr, 10, 64)
+			if err != nil || ts < pushBefore-60 || ts > pushAfter+60 {
+				t.Fatalf("bare remote timestamp %q outside real push window [%d,%d]", tsStr, pushBefore-60, pushAfter+60)
+			}
 		}
 		treeNames := strings.Split(runGitCmd(t, bareRemote, nil, "ls-tree", "-r", "--name-only", "main"), "\n")
 		for _, p := range treeNames {

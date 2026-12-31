@@ -8,10 +8,10 @@
 
 ### Protected Against an Untrusted Remote
 
-The remote repository stores a single neutral branch (`main` by default) with synthetic commits (`githidecrypt <noreply@githidecrypt.local>`, timestamp `0 +0000`, message `sync #1`, `sync #2`, …). An attacker or provider with full read access to the remote cannot read:
+The remote repository stores a single neutral branch (`main` by default) with synthetic commits (`githidecrypt <noreply@githidecrypt.local>`, current UTC timestamp by default, message `sync #1`, `sync #2`, …). An attacker or provider with full read access to the remote cannot read:
 
 - File contents, file names, or directory structure
-- Commit messages, author/committer names, emails, or timestamps
+- Commit messages, author/committer names, emails, or original commit timestamps (remote commit timestamps default to the push time; use `githidecrypt commit date null` to hide them)
 - Branch names, tag names, or commit DAG topology
 
 ### Observable by the Remote (Out of Scope)

@@ -1054,8 +1054,10 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 			runGitTest(t, repoA, "push", "-u", "origin", "main")
 		}
 
-		// 1. Default -> sync #1, timestamp 0
+		// 1. Default -> sync #1, real timestamp
+		firstBefore := time.Now().UTC().Unix()
 		commitAndPush("f1.txt", "1")
+		firstAfter := time.Now().UTC().Unix()
 		// 2. Fixed text "sync"
 		if _, errOut, code := runCLI(t, repoA, "commit", "text", "sync"); code != 0 {
 			t.Fatalf("commit text failed: %s", errOut)
@@ -1111,14 +1113,14 @@ func TestCLIEndToEndWorkflows(t *testing.T) {
 		if ts, msg := parseLine(2); msg != "backup #4" || ts <= 0 || ts%86400 != 0 {
 			t.Fatalf("commit 4 = (%d, %q), want UTC midnight timestamp and backup #4", ts, msg)
 		}
-		if ts, msg := parseLine(3); ts != 0 || msg != "backup #3" {
-			t.Fatalf("commit 3 = (%d, %q), want (0, backup #3)", ts, msg)
+		if ts, msg := parseLine(3); msg != "backup #3" || ts < firstBefore-60 || ts > nowAfter+60 {
+			t.Fatalf("commit 3 = (%d, %q), want real timestamp in [%d,%d] and backup #3", ts, msg, firstBefore-60, nowAfter+60)
 		}
-		if ts, msg := parseLine(4); ts != 0 || msg != "sync" {
-			t.Fatalf("commit 2 = (%d, %q), want (0, sync)", ts, msg)
+		if ts, msg := parseLine(4); msg != "sync" || ts < firstBefore-60 || ts > nowAfter+60 {
+			t.Fatalf("commit 2 = (%d, %q), want real timestamp in [%d,%d] and sync", ts, msg, firstBefore-60, nowAfter+60)
 		}
-		if ts, msg := parseLine(5); ts != 0 || msg != "sync #1" {
-			t.Fatalf("commit 1 = (%d, %q), want (0, sync #1)", ts, msg)
+		if ts, msg := parseLine(5); msg != "sync #1" || ts < firstBefore-60 || ts > firstAfter+60 {
+			t.Fatalf("commit 1 = (%d, %q), want real timestamp in [%d,%d] and sync #1", ts, msg, firstBefore-60, firstAfter+60)
 		}
 
 		// Verify commit show and status reflect current configuration.
@@ -1201,8 +1203,10 @@ func TestTransparentWorkflowAndRemoteOpacity(t *testing.T) {
 	runGitTest(t, workDir, "commit", "-m", "Add billing API keys")
 	runGitTest(t, workDir, "checkout", "main")
 
+	opacityPushBefore := time.Now().UTC().Unix()
 	runGitTest(t, workDir, "push", "-u", "origin", "main")
 	runGitTest(t, workDir, "push", "origin", "feature/confidential-billing")
+	opacityPushAfter := time.Now().UTC().Unix()
 
 	// 4. Audit the bare remote repository: only opaque objects, refs.enc, vault.json, and neutral metadata.
 	refsOut := runGitTest(t, bareRemote, "show-ref")
@@ -1213,16 +1217,24 @@ func TestTransparentWorkflowAndRemoteOpacity(t *testing.T) {
 
 	logMeta := runGitTest(t, bareRemote, "log", "--format=%an|%ae|%at|%cn|%ce|%ct|%s", "main")
 	logLines := strings.Split(logMeta, "\n")
-	wantLines := []string{
-		"githidecrypt|noreply@githidecrypt.local|0|githidecrypt|noreply@githidecrypt.local|0|sync #2",
-		"githidecrypt|noreply@githidecrypt.local|0|githidecrypt|noreply@githidecrypt.local|0|sync #1",
-	}
-	if len(logLines) != len(wantLines) {
-		t.Fatalf("expected %d remote sync commits, got %d:\n%s", len(wantLines), len(logLines), logMeta)
+	wantMessages := []string{"sync #2", "sync #1"}
+	if len(logLines) != len(wantMessages) {
+		t.Fatalf("expected %d remote sync commits, got %d:\n%s", len(wantMessages), len(logLines), logMeta)
 	}
 	for i, line := range logLines {
-		if line != wantLines[i] {
-			t.Fatalf("remote commit %d leaked metadata or wrong sequence: got %q, want %q", i, line, wantLines[i])
+		parts := strings.Split(line, "|")
+		if len(parts) != 7 {
+			t.Fatalf("remote commit %d malformed: %q", i, line)
+		}
+		if parts[0] != "githidecrypt" || parts[1] != "noreply@githidecrypt.local" ||
+			parts[3] != "githidecrypt" || parts[4] != "noreply@githidecrypt.local" || parts[6] != wantMessages[i] {
+			t.Fatalf("remote commit %d leaked metadata or wrong sequence: got %q, want message %q", i, line, wantMessages[i])
+		}
+		for _, tsStr := range []string{parts[2], parts[5]} {
+			ts, err := strconv.ParseInt(tsStr, 10, 64)
+			if err != nil || ts < opacityPushBefore-60 || ts > opacityPushAfter+60 {
+				t.Fatalf("remote commit %d timestamp %q outside real push window [%d,%d]", i, tsStr, opacityPushBefore-60, opacityPushAfter+60)
+			}
 		}
 	}
 

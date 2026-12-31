@@ -422,7 +422,7 @@ func TestCommitMetaFormattingAndConfig(t *testing.T) {
 
 	// Default config when unset.
 	def := LoadCommitMeta(gitDir, "origin")
-	if def.Text != "sync" || !def.Incremental || def.DateMode != CommitDateNull {
+	if def.Text != "sync" || !def.Incremental || def.DateMode != CommitDateReal {
 		t.Fatalf("unexpected default CommitMeta: %+v", def)
 	}
 

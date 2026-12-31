@@ -722,7 +722,7 @@ func DefaultCommitMeta() CommitMeta {
 	return CommitMeta{
 		Text:        "sync",
 		Incremental: true,
-		DateMode:    CommitDateNull,
+		DateMode:    CommitDateReal,
 	}
 }
 
@@ -833,7 +833,7 @@ func formatShadowCommitTimestamp(meta CommitMeta) string {
 	}
 	mode, err := ValidateCommitDateMode(meta.DateMode)
 	if err != nil {
-		mode = CommitDateNull
+		mode = CommitDateReal
 	}
 	switch mode {
 	case CommitDateReal:
